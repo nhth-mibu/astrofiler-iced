@@ -65,6 +65,8 @@ const TABS: &[(Tab, &str)] = &[
 /// The task that moves folders to the inbox; the web version opens when it
 /// has finished.
 const MOVE_TO_INBOX: &str = "Move to inbox";
+const SCAN_TELESCOPE: &str = "Scanning telescope";
+const EJECT_TELESCOPE: &str = "Ejecting telescope";
 
 struct Job {
     name: String,
@@ -78,6 +80,10 @@ enum Confirm {
     DeleteFromTelescope {
         folders: Vec<String>,
         files: Vec<RemoteFile>,
+    },
+    EjectTelescope {
+        name: &'static str,
+        path: PathBuf,
     },
     QuitDuringJob,
 }
@@ -183,19 +189,13 @@ impl App {
             inbox_exclude_text,
             cfg,
         };
-        // Offer USB telescopes straight away.
+        // Offer USB telescopes straight away and automatically scan the first one.
         let usb = telescope::find_usb();
+        *lock(&app.scope.found) = usb.clone();
         if let Some(f) = usb.first() {
-            app.status = format!("Found {}", f.label);
-            if let Link::Usb(p) = &f.link {
-                app.scope.telescope = telescope::all()
-                    .iter()
-                    .position(|t| t.id() == f.telescope.id())
-                    .unwrap_or(0);
-                app.scope.usb_path = p.to_string_lossy().into();
-            }
+            app.apply_found(f);
+            app.start_scan();
         }
-        *lock(&app.scope.found) = usb;
         app
     }
 
@@ -250,6 +250,10 @@ impl App {
                 let n = lock(&self.scope.files).len();
                 self.scope.selected = vec![false; n];
                 self.scope.anchor = None;
+            }
+            if job.name == EJECT_TELESCOPE && ok {
+                self.scope.usb_path.clear();
+                self.scope.expanded.clear();
             }
             // Downloads and moves change what is in the download folder.
             self.local_dir = None;
@@ -405,6 +409,37 @@ impl eframe::App for App {
     }
 }
 
+fn pick_detected_usb<'a>(
+    prev: &[Found],
+    current: &'a [Found],
+    current_usb_path: &str,
+) -> Option<&'a Found> {
+    let was_usb = |link: &Link| {
+        prev.iter()
+            .any(|p| matches!(&p.link, Link::Usb(_)) && &p.link == link)
+    };
+    if let Some(new_usb) = current
+        .iter()
+        .find(|f| matches!(&f.link, Link::Usb(_)) && !was_usb(&f.link))
+    {
+        return Some(new_usb);
+    }
+    if current.len() == 1 {
+        return Some(&current[0]);
+    }
+    let cur_trimmed = current_usb_path.trim();
+    if !cur_trimmed.is_empty() {
+        let cur_path = Path::new(cur_trimmed);
+        if let Some(existing) = current
+            .iter()
+            .find(|f| matches!(&f.link, Link::Usb(p) if p == cur_path))
+        {
+            return Some(existing);
+        }
+    }
+    current.first()
+}
+
 fn job_status_row(
     ui: &mut egui::Ui,
     name: &str,
@@ -451,6 +486,84 @@ fn interaction_style(s: &mut egui::Style) {
 impl App {
     // ------------------------------------------------------------ Telescopes
 
+    fn current_link(&self) -> Link {
+        if self.scope.usb {
+            Link::Usb(PathBuf::from(self.scope.usb_path.trim()))
+        } else {
+            Link::Network(self.scope.host.clone())
+        }
+    }
+
+    fn apply_found(&mut self, f: &Found) {
+        self.scope.telescope = telescope::all()
+            .iter()
+            .position(|t| t.id() == f.telescope.id())
+            .unwrap_or(0);
+        match &f.link {
+            Link::Usb(p) => {
+                self.scope.usb = true;
+                self.scope.usb_path = p.to_string_lossy().into();
+                self.scope.host = f.telescope.default_host(&self.cfg);
+            }
+            Link::Network(h) => {
+                self.scope.usb = false;
+                self.scope.host = h.clone();
+            }
+        }
+    }
+
+    fn start_scan(&mut self) {
+        if self.scope.usb {
+            let trimmed = self.scope.usb_path.trim().to_string();
+            if trimmed.is_empty() {
+                self.status = "Select or detect a USB telescope drive first".into();
+                return;
+            }
+            self.scope.usb_path = trimmed.clone();
+            if let Some(found) = telescope::identify_usb(Path::new(&trimmed)) {
+                self.apply_found(&found);
+            }
+        }
+        if self.jobs.iter().any(|j| j.name == SCAN_TELESCOPE) {
+            self.status = format!("{SCAN_TELESCOPE} is already running");
+            return;
+        }
+        lock(&self.scope.files).clear();
+        self.scope.selected.clear();
+        self.scope.expanded.clear();
+        self.scope.anchor = None;
+
+        let scopes = telescope::all();
+        let t = scopes[self.scope.telescope.min(scopes.len() - 1)];
+        let link = self.current_link();
+        let slot = self.scope.files.clone();
+        let stacked = self.scope.include_stacked;
+        self.spawn(SCAN_TELESCOPE, move |cfg, p| {
+            p.update(0, 0, &format!("Connecting to {} ({link})…", t.name()));
+            let mut s = telescope::connect(cfg, t, &link)?;
+            let files = s.scan(stacked)?;
+            let n = files.len();
+            let size: u64 = files.iter().map(|f| f.size).sum();
+            *lock(&slot) = files;
+            Ok(format!("{n} files ({})", util::human_size(size)))
+        });
+    }
+
+    fn start_eject(&mut self, name: &'static str, path: PathBuf) {
+        let files_slot = self.scope.files.clone();
+        let found_slot = self.scope.found.clone();
+        self.spawn(EJECT_TELESCOPE, move |_cfg, p| {
+            p.update(0, 0, &format!("Ejecting {name} ({})…", path.display()));
+            telescope::eject_usb(&path)?;
+            lock(&files_slot).clear();
+            *lock(&found_slot) = telescope::find_usb();
+            Ok(format!(
+                "{name} ({}) ejected — safe to unplug",
+                path.display()
+            ))
+        });
+    }
+
     fn telescopes_tab(&mut self, ui: &mut egui::Ui) {
         let scopes = telescope::all();
         ui.heading("Download from a smart telescope");
@@ -458,31 +571,40 @@ impl App {
         ui.add_space(6.0);
 
         let found = lock(&self.scope.found).clone();
+        let active_id = scopes[self.scope.telescope.min(scopes.len() - 1)].id();
+        let active_link = self.current_link();
         ui.horizontal_wrapped(|ui| {
             ui.label("Detected:");
             if found.is_empty() {
                 ui.weak("nothing yet");
             }
             for f in &found {
-                if ui.button(&f.label).clicked() {
-                    self.scope.telescope = scopes
-                        .iter()
-                        .position(|t| t.id() == f.telescope.id())
-                        .unwrap_or(0);
-                    match &f.link {
-                        Link::Usb(p) => {
-                            self.scope.usb = true;
-                            self.scope.usb_path = p.to_string_lossy().into();
-                        }
-                        Link::Network(h) => {
-                            self.scope.usb = false;
-                            self.scope.host = h.clone();
-                        }
-                    }
+                let is_active = f.telescope.id() == active_id && f.link == active_link;
+                if ui.selectable_label(is_active, &f.label).clicked() {
+                    self.apply_found(f);
+                    self.start_scan();
                 }
             }
             if ui.button("🔌 Detect USB").clicked() {
-                *lock(&self.scope.found) = telescope::find_usb();
+                let prev = found.clone();
+                let usb = telescope::find_usb();
+                *lock(&self.scope.found) = usb.clone();
+                if let Some(chosen) = pick_detected_usb(&prev, &usb, &self.scope.usb_path) {
+                    self.apply_found(chosen);
+                    self.start_scan();
+                } else {
+                    self.status = "No USB telescope found".into();
+                    if self.scope.usb
+                        && !self.scope.usb_path.is_empty()
+                        && !Path::new(&self.scope.usb_path).is_dir()
+                    {
+                        self.scope.usb_path.clear();
+                        lock(&self.scope.files).clear();
+                        self.scope.selected.clear();
+                        self.scope.expanded.clear();
+                        self.scope.anchor = None;
+                    }
+                }
             }
             if ui.button("📡 Scan Wi-Fi").clicked() {
                 let slot = self.scope.found.clone();
@@ -511,6 +633,14 @@ impl App {
                             .clicked()
                         {
                             self.scope.host = t.default_host(&self.cfg);
+                            if self.scope.usb {
+                                if let Some(f) = found.iter().find(|f| {
+                                    f.telescope.id() == t.id() && matches!(f.link, Link::Usb(_))
+                                }) {
+                                    self.apply_found(f);
+                                    self.start_scan();
+                                }
+                            }
                         }
                     }
                 });
@@ -532,7 +662,12 @@ impl App {
                             self.picker.open("usb", &self.scope.usb_path, ui.ctx());
                         }
                         if let Some(p) = self.picker.take("usb") {
-                            self.scope.usb_path = p;
+                            if let Some(found) = telescope::identify_usb(Path::new(&p)) {
+                                self.apply_found(&found);
+                                self.start_scan();
+                            } else {
+                                self.scope.usb_path = p;
+                            }
                         }
                     });
                 } else {
@@ -566,26 +701,29 @@ impl App {
                 ui.end_row();
             });
 
-        let link = if self.scope.usb {
-            Link::Usb(PathBuf::from(&self.scope.usb_path))
-        } else {
-            Link::Network(self.scope.host.clone())
-        };
         let t = scopes[self.scope.telescope.min(scopes.len() - 1)];
+        let scope_busy = self.jobs.iter().any(|j| j.name.ends_with(" telescope"));
+        let usb_trim = self.scope.usb_path.trim().to_string();
         ui.horizontal(|ui| {
             if ui.button("🔍 Connect & list files").clicked() {
-                let slot = self.scope.files.clone();
-                let link = link.clone();
-                let stacked = self.scope.include_stacked;
-                self.spawn("Scanning telescope", move |cfg, p| {
-                    p.update(0, 0, &format!("Connecting to {} ({link})…", t.name()));
-                    let mut s = telescope::connect(cfg, t, &link)?;
-                    let files = s.scan(stacked)?;
-                    let n = files.len();
-                    let size: u64 = files.iter().map(|f| f.size).sum();
-                    *lock(&slot) = files;
-                    Ok(format!("{n} files ({})", util::human_size(size)))
-                });
+                self.start_scan();
+            }
+            if self.scope.usb {
+                let can_eject = !scope_busy && !usb_trim.is_empty();
+                let resp = ui
+                    .add_enabled(can_eject, egui::Button::new("⏏ Eject telescope"))
+                    .on_hover_text("Safely unmount and eject the USB telescope drive")
+                    .on_disabled_hover_text(if scope_busy {
+                        "Wait for the running telescope task to finish first"
+                    } else {
+                        "Select or detect a USB telescope drive first"
+                    });
+                if resp.clicked() {
+                    self.confirm = Some(Confirm::EjectTelescope {
+                        name: t.name(),
+                        path: PathBuf::from(&usb_trim),
+                    });
+                }
             }
         });
 
@@ -1234,6 +1372,10 @@ impl App {
                     what.join(" and ")
                 )
             }
+            Confirm::EjectTelescope { name, path } => format!(
+                "Safely eject {name} ({})? Make sure you are finished with the telescope.",
+                path.display()
+            ),
             Confirm::QuitDuringJob => "A task is still running. Quit anyway? Work finished so far is kept.".to_string(),
         };
         let mut answer = None;
@@ -1261,6 +1403,7 @@ impl App {
                 Confirm::DeleteFromTelescope { folders, files } => {
                     self.start_delete(folders, files)
                 }
+                Confirm::EjectTelescope { name, path } => self.start_eject(name, path),
                 Confirm::QuitDuringJob => {
                     for job in &self.jobs {
                         job.state.cancel.store(true, Ordering::SeqCst);
@@ -1362,5 +1505,47 @@ mod tests {
             (short_panel.height() - long_panel.height()).abs() <= 0.5,
             "status panel height changed between short ({short_panel:?}) and long ({long_panel:?})"
         );
+    }
+
+    #[test]
+    fn pick_detected_usb_prefers_new_then_current_then_first() {
+        let seestar = telescope::find("seestar").unwrap();
+        let dwarf = telescope::find("dwarf").unwrap();
+        let f_seestar = Found {
+            telescope: seestar,
+            link: Link::Usb(PathBuf::from("/Volumes/Seestar")),
+            label: "Seestar on /Volumes/Seestar".into(),
+        };
+        let f_dwarf = Found {
+            telescope: dwarf,
+            link: Link::Usb(PathBuf::from("/Volumes/DWARF3")),
+            label: "DWARF on /Volumes/DWARF3".into(),
+        };
+
+        let both = [f_seestar.clone(), f_dwarf.clone()];
+
+        // Newly plugged-in drive wins over an already-present one.
+        let picked =
+            pick_detected_usb(std::slice::from_ref(&f_seestar), &both, "/Volumes/Seestar").unwrap();
+        assert_eq!(picked.telescope.id(), "dwarf");
+
+        // Single detected drive is chosen regardless of previous list.
+        let picked = pick_detected_usb(
+            std::slice::from_ref(&f_seestar),
+            std::slice::from_ref(&f_seestar),
+            "",
+        )
+        .unwrap();
+        assert_eq!(picked.telescope.id(), "seestar");
+
+        // When multiple are already present, keep the one matching current_usb_path.
+        let picked = pick_detected_usb(&both, &both, "/Volumes/DWARF3").unwrap();
+        assert_eq!(picked.telescope.id(), "dwarf");
+
+        // Otherwise fall back to the first detected drive.
+        let picked = pick_detected_usb(&both, &both, "/Volumes/Other").unwrap();
+        assert_eq!(picked.telescope.id(), "seestar");
+
+        assert!(pick_detected_usb(&[], &[], "").is_none());
     }
 }

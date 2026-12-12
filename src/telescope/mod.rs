@@ -499,6 +499,221 @@ pub fn find_usb() -> Vec<Found> {
     found
 }
 
+fn is_mount_parent(path: &Path) -> bool {
+    if path.as_os_str().is_empty() || path == Path::new("/") {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    if path == Path::new("/Volumes") {
+        return true;
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if matches!(
+            path.to_str(),
+            Some("/media" | "/mnt" | "/run" | "/run/media")
+        ) {
+            return true;
+        }
+        if let Ok(user) = std::env::var("USER") {
+            if !user.is_empty()
+                && (path == Path::new(&format!("/media/{user}"))
+                    || path == Path::new(&format!("/run/media/{user}")))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Identify which telescope owns `path` (or up to 2 ancestor directories,
+/// stopping before `/` or mount parents) and return its canonical USB root.
+pub fn identify_usb(path: &Path) -> Option<Found> {
+    if path.as_os_str().is_empty() || !path.is_dir() {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    let mut cur = Some(path);
+    for _ in 0..=2 {
+        let Some(p) = cur else { break };
+        if is_mount_parent(p) {
+            break;
+        }
+        candidates.push(p);
+        cur = p.parent();
+    }
+    // Prefer the highest matching ancestor (e.g. `/Volumes/DWARF3` over
+    // `/Volumes/DWARF3/Astronomy`).
+    for &root in candidates.iter().rev() {
+        for t in all() {
+            if t.detect_usb(root) {
+                return Some(Found {
+                    telescope: *t,
+                    link: Link::Usb(root.to_path_buf()),
+                    label: format!("{} on {}", t.name(), root.display()),
+                });
+            }
+        }
+    }
+    None
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn macos_volume_root(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut comps = path.components();
+    if comps.next() != Some(Component::RootDir) {
+        return None;
+    }
+    match comps.next() {
+        Some(Component::Normal(s)) if s == "Volumes" => {}
+        _ => return None,
+    }
+    match comps.next() {
+        Some(Component::Normal(vol)) if !vol.is_empty() => {
+            Some(PathBuf::from("/Volumes").join(vol))
+        }
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_drive_letter(path: &Path) -> Option<char> {
+    let s = path.to_str()?;
+    let b = s.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let letter = (b[0] as char).to_ascii_uppercase();
+        if letter != 'C' {
+            return Some(letter);
+        }
+    }
+    None
+}
+
+fn cmd_err(out: &std::process::Output) -> String {
+    let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    if !err.is_empty() {
+        return err;
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if !stdout.is_empty() {
+        return stdout;
+    }
+    format!("exit status {}", out.status)
+}
+
+/// Safely eject a mounted USB telescope drive.
+pub fn eject_usb(path: &Path) -> Result<()> {
+    if path.as_os_str().is_empty() || !path.exists() {
+        bail!("USB drive {} is not mounted", path.display());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let vol = macos_volume_root(path).ok_or_else(|| {
+            anyhow!(
+                "refusing to eject {}: not a mounted volume under /Volumes",
+                path.display()
+            )
+        })?;
+        let out = std::process::Command::new("/usr/sbin/diskutil")
+            .arg("eject")
+            .arg(&vol)
+            .output()?;
+        if !out.status.success() {
+            bail!("diskutil eject failed: {}", cmd_err(&out));
+        }
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if path == Path::new("/") {
+            bail!("refusing to eject /");
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        let mut last_err = None;
+        if let Ok(out) = std::process::Command::new("findmnt")
+            .args(["-n", "-o", "SOURCE", "--target", &path_str])
+            .output()
+        {
+            if out.status.success() {
+                let dev = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if dev.starts_with("/dev/") {
+                    match std::process::Command::new("udisksctl")
+                        .args(["unmount", "-b", &dev])
+                        .output()
+                    {
+                        Ok(u) if u.status.success() => {
+                            if let Ok(p) = std::process::Command::new("udisksctl")
+                                .args(["power-off", "-b", &dev])
+                                .output()
+                            {
+                                if !p.status.success() {
+                                    log::warn!("udisksctl power-off {dev} failed: {}", cmd_err(&p));
+                                }
+                            }
+                            return Ok(());
+                        }
+                        Ok(u) => last_err = Some(cmd_err(&u)),
+                        Err(e) => last_err = Some(e.to_string()),
+                    }
+                }
+            }
+        }
+        for (prog, args) in [
+            ("gio", vec!["mount", "-e", &path_str]),
+            ("gio", vec!["mount", "-u", &path_str]),
+            ("umount", vec![path_str.as_str()]),
+        ] {
+            match std::process::Command::new(prog).args(&args).output() {
+                Ok(o) if o.status.success() => return Ok(()),
+                Ok(o) => {
+                    let err = cmd_err(&o);
+                    if !err.is_empty() {
+                        last_err = Some(err);
+                    }
+                }
+                Err(e) => {
+                    if last_err.is_none() {
+                        last_err = Some(e.to_string());
+                    }
+                }
+            }
+        }
+        bail!(
+            "could not eject {}: {}",
+            path.display(),
+            last_err.unwrap_or_else(|| "no eject command succeeded".into())
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let letter = windows_drive_letter(path).ok_or_else(|| {
+            anyhow!(
+                "refusing to eject {}: not a removable drive path",
+                path.display()
+            )
+        })?;
+        let script = format!(
+            "$sh = New-Object -ComObject Shell.Application; $i = $sh.Namespace(17).ParseName('{letter}:'); if ($null -eq $i) {{ exit 1 }}; $i.InvokeVerb('Eject')"
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .output()?;
+        if !out.status.success() {
+            bail!("could not eject {}: {}", path.display(), cmd_err(&out));
+        }
+        let root = PathBuf::from(format!("{letter}:\\"));
+        for _ in 0..10 {
+            if !root.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Ok(())
+    }
+}
+
 fn mount_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     #[cfg(target_os = "windows")]
@@ -526,6 +741,7 @@ fn mount_roots() -> Vec<PathBuf> {
             }
         }
     }
+    roots.sort();
     roots
 }
 
@@ -880,5 +1096,83 @@ mod tests {
             .join("usb/Astronomy/CALI_FRAME/dark/cam_0")
             .is_dir());
         assert_eq!(s.scan(true).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn identify_usb_recognizes_seestar_dwarf_and_subfolders() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let seestar_root = tmp.path().join("seestar_drive");
+        let seestar_myworks = seestar_root.join("MyWorks");
+        std::fs::create_dir_all(seestar_myworks.join("M 42_sub")).unwrap();
+        let f1 = identify_usb(&seestar_root).unwrap();
+        assert_eq!(f1.telescope.id(), "seestar");
+        assert_eq!(f1.link, Link::Usb(seestar_root.clone()));
+        let f2 = identify_usb(&seestar_myworks).unwrap();
+        assert_eq!(f2.telescope.id(), "seestar");
+        assert_eq!(f2.link, Link::Usb(seestar_root));
+
+        let dwarf_root = tmp.path().join("dwarf_drive");
+        let dwarf_astro = dwarf_root.join("Astronomy");
+        std::fs::create_dir_all(dwarf_astro.join("DWARF_RAW_TELE_M 31_EXP_15_GAIN_60_2025-01-01"))
+            .unwrap();
+        let f3 = identify_usb(&dwarf_root).unwrap();
+        assert_eq!(f3.telescope.id(), "dwarf");
+        assert_eq!(f3.link, Link::Usb(dwarf_root.clone()));
+        let f4 = identify_usb(&dwarf_astro).unwrap();
+        assert_eq!(f4.telescope.id(), "dwarf");
+        assert_eq!(f4.link, Link::Usb(dwarf_root));
+
+        // Emptied DWARF 3 drive with `DWARF*` volume name + `Astronomy/`.
+        let empty_dwarf_outer = tmp.path().join("mount_empty");
+        let empty_dwarf = empty_dwarf_outer.join("DWARF3");
+        let empty_astro = empty_dwarf.join("Astronomy");
+        std::fs::create_dir_all(&empty_astro).unwrap();
+        let f5 = identify_usb(&empty_astro).unwrap();
+        assert_eq!(f5.telescope.id(), "dwarf");
+        assert_eq!(f5.link, Link::Usb(empty_dwarf.clone()));
+        let mut s = connect(&Config::default(), f5.telescope, &f5.link).unwrap();
+        assert!(s.scan(true).unwrap().is_empty());
+
+        let unrelated = tmp.path().join("unrelated/sub");
+        std::fs::create_dir_all(&unrelated).unwrap();
+        assert!(identify_usb(&unrelated).is_none());
+    }
+
+    #[test]
+    fn macos_volume_root_accepts_volumes_and_rejects_system_paths() {
+        assert_eq!(
+            macos_volume_root(Path::new("/Volumes/DWARF3")),
+            Some(PathBuf::from("/Volumes/DWARF3"))
+        );
+        assert_eq!(
+            macos_volume_root(Path::new("/Volumes/DWARF3/Astronomy")),
+            Some(PathBuf::from("/Volumes/DWARF3"))
+        );
+        assert_eq!(macos_volume_root(Path::new("/")), None);
+        assert_eq!(macos_volume_root(Path::new("/Volumes")), None);
+        assert_eq!(macos_volume_root(Path::new("/Users/test/Desktop")), None);
+        assert_eq!(macos_volume_root(Path::new("Volumes/DWARF3")), None);
+    }
+
+    #[test]
+    fn windows_drive_letter_accepts_removable_and_rejects_c_and_relative() {
+        assert_eq!(windows_drive_letter(Path::new("E:\\")), Some('E'));
+        assert_eq!(windows_drive_letter(Path::new("e:/MyWorks")), Some('E'));
+        assert_eq!(windows_drive_letter(Path::new("D:")), Some('D'));
+        assert_eq!(windows_drive_letter(Path::new("C:\\")), None);
+        assert_eq!(windows_drive_letter(Path::new("c:/Astronomy")), None);
+        assert_eq!(windows_drive_letter(Path::new("relative\\path")), None);
+        assert_eq!(windows_drive_letter(Path::new("/Volumes/DWARF3")), None);
+    }
+
+    #[test]
+    fn eject_usb_rejects_empty_and_missing_paths() {
+        let err = eject_usb(Path::new("")).unwrap_err();
+        assert!(err.to_string().contains("not mounted"), "{err:#}");
+        let tmp = tempfile::tempdir().unwrap();
+        let missing = tmp.path().join("does_not_exist");
+        let err = eject_usb(&missing).unwrap_err();
+        assert!(err.to_string().contains("not mounted"), "{err:#}");
     }
 }

@@ -15,12 +15,12 @@ use super::transport::{is_fits, join, FtpTransport, Transport};
 use super::{RemoteFile, ScanOptions, Telescope};
 use crate::config::Config;
 use crate::fits::{Header, Value};
-use anyhow::{anyhow, bail, Result};
+use anyhow::{bail, Result};
 use std::path::{Component, Path};
 
 pub struct Dwarf;
 
-const ROOTS: &[&str] = &["", "Astronomy", "DWARF3/Astronomy"];
+const ROOTS: &[&str] = &["", "Astronomy", "DWARF3/Astronomy", "DWARF 3/Astronomy"];
 
 fn is_dwarf_dir(name: &str) -> bool {
     name.starts_with("DWARF_RAW") || name == "CALI_FRAME" || name == "DWARF_DARK"
@@ -55,19 +55,29 @@ impl Telescope for Dwarf {
             .is_ok_and(|mut t| find_root(t.as_mut()).is_some())
     }
     fn detect_usb(&self, root: &Path) -> bool {
-        ROOTS.iter().any(|sub| {
+        let has_dwarf_subdirs = ROOTS.iter().any(|sub| {
             std::fs::read_dir(root.join(sub))
                 .map(|rd| {
                     rd.flatten()
                         .any(|e| is_dwarf_dir(&e.file_name().to_string_lossy()))
                 })
                 .unwrap_or(false)
-        })
+        });
+        let named_dwarf_with_astronomy = root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.to_ascii_uppercase().starts_with("DWARF"))
+            && root.join("Astronomy").is_dir();
+        has_dwarf_subdirs || named_dwarf_with_astronomy
     }
 
     fn scan(&self, t: &mut dyn Transport, opts: &ScanOptions) -> Result<Vec<RemoteFile>> {
-        let (root, entries) = find_root(t)
-            .ok_or_else(|| anyhow!("no DWARF_RAW / CALI_FRAME folders found; is this a DWARF?"))?;
+        let Some((root, entries)) = find_root(t) else {
+            if ROOTS.iter().filter(|r| !r.is_empty()).any(|r| t.exists(r)) {
+                return Ok(Vec::new());
+            }
+            bail!("no DWARF_RAW / CALI_FRAME folders found; is this a DWARF?");
+        };
         let rel = |p: &str| {
             p.strip_prefix(root)
                 .unwrap_or(p)
