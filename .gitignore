@@ -6,3 +6,4 @@
 astrofiler.ini
 astrofiler.log
 .codegraph/
+.DS_Store

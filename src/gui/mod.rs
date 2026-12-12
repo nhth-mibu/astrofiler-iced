@@ -382,29 +382,10 @@ impl eframe::App for App {
 
         egui::Panel::bottom("status").show(root, |ui| {
             for job in &self.jobs {
-                ui.horizontal(|ui| {
-                    let (done, total, msg) = job.state.snapshot();
-                    ui.spinner();
-                    ui.label(RichText::new(&job.name).strong());
-                    let frac = if total > 0 {
-                        done as f32 / total as f32
-                    } else {
-                        0.0
-                    };
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .desired_width(260.0)
-                            .text(if total > 0 {
-                                format!("{done}/{total}")
-                            } else {
-                                String::new()
-                            }),
-                    );
-                    ui.label(msg);
-                    if ui.button("Cancel").clicked() {
-                        job.state.cancel.store(true, Ordering::SeqCst);
-                    }
-                });
+                let (done, total, msg) = job.state.snapshot();
+                if job_status_row(ui, &job.name, done, total, &msg).clicked() {
+                    job.state.cancel.store(true, Ordering::SeqCst);
+                }
             }
             if self.jobs.is_empty() {
                 ui.label(&self.status);
@@ -422,6 +403,42 @@ impl eframe::App for App {
 
         self.dialogs(ctx);
     }
+}
+
+fn job_status_row(
+    ui: &mut egui::Ui,
+    name: &str,
+    done: usize,
+    total: usize,
+    msg: &str,
+) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spinner();
+        ui.label(RichText::new(name).strong());
+        let frac = if total > 0 {
+            done as f32 / total as f32
+        } else {
+            0.0
+        };
+        ui.add(
+            egui::ProgressBar::new(frac)
+                .desired_width(260.0)
+                .text(if total > 0 {
+                    format!("{done}/{total}")
+                } else {
+                    String::new()
+                }),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let cancel = ui.button("Cancel");
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(egui::Label::new(msg).truncate());
+            });
+            cancel
+        })
+        .inner
+    })
+    .inner
 }
 
 fn interaction_style(s: &mut egui::Style) {
@@ -1283,4 +1300,67 @@ fn log_tab(ui: &mut egui::Ui) {
                 ui.label(if let Some(c) = color { t.color(c) } else { t });
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn measure_status_row(name: &str, msg: &str) -> (egui::Rect, egui::Rect) {
+        let ctx = egui::Context::default();
+        let mut cancel_rect = egui::Rect::NOTHING;
+        let mut panel_rect = egui::Rect::NOTHING;
+        for _ in 0..2 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1000.0, 600.0),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw_input, |ui| {
+                let panel_resp = egui::Panel::bottom("status").show(ui, |ui| {
+                    let cancel = job_status_row(ui, name, 3, 10, msg);
+                    cancel_rect = cancel.rect;
+                });
+                panel_rect = panel_resp.response.rect;
+            });
+            out.textures_delta.clear();
+        }
+        (cancel_rect, panel_rect)
+    }
+
+    #[test]
+    fn cancel_button_pinned_right_across_filename_lengths() {
+        let long_msg = format!("{}.fits", "very_long_astro_filename_".repeat(12));
+        let (short_cancel, short_panel) = measure_status_row("Downloading", "a.fit");
+        let (long_cancel, long_panel) = measure_status_row("Downloading", &long_msg);
+        let (other_cancel, _) = measure_status_row("Deleting from telescope", "x.fit");
+
+        for (label, rect) in [
+            ("short", short_cancel),
+            ("long", long_cancel),
+            ("other", other_cancel),
+        ] {
+            assert!(
+                rect.max.x > 950.0 && rect.max.x <= 1000.0,
+                "{label} cancel rect max.x out of expected right-pinned range: {rect:?}"
+            );
+        }
+
+        assert!(
+            (short_cancel.min.x - long_cancel.min.x).abs() <= 0.5
+                && (short_cancel.max.x - long_cancel.max.x).abs() <= 0.5,
+            "cancel button shifted between short ({short_cancel:?}) and long ({long_cancel:?})"
+        );
+        assert!(
+            (short_cancel.min.x - other_cancel.min.x).abs() <= 0.5
+                && (short_cancel.max.x - other_cancel.max.x).abs() <= 0.5,
+            "cancel button shifted between job names ({short_cancel:?}) and ({other_cancel:?})"
+        );
+        assert!(
+            (short_panel.height() - long_panel.height()).abs() <= 0.5,
+            "status panel height changed between short ({short_panel:?}) and long ({long_panel:?})"
+        );
+    }
 }
