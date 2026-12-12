@@ -23,6 +23,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
+use style::Look;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -30,9 +31,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 const BASE_SIZE: iced::Size = iced::Size::new(1400.0, 880.0);
 const ORANGE: Color = Color::from_rgb(230.0 / 255.0, 150.0 / 255.0, 60.0 / 255.0);
-const RED_ORANGE: Color = Color::from_rgb(230.0 / 255.0, 120.0 / 255.0, 60.0 / 255.0);
 const LOG_RED: Color = Color::from_rgb(230.0 / 255.0, 90.0 / 255.0, 90.0 / 255.0);
 const LOG_AMBER: Color = Color::from_rgb(230.0 / 255.0, 170.0 / 255.0, 60.0 / 255.0);
+
+mod style;
 
 pub fn run(cfg: Config) -> Result<()> {
     let mut win = window::Settings {
@@ -356,11 +358,8 @@ impl App {
     }
 
     fn theme(&self) -> Theme {
-        if self.cfg.theme == "light" {
-            Theme::Light
-        } else {
-            Theme::Dark
-        }
+        // The settings tab's choice, so picking a theme previews it at once.
+        Look::find(&self.cfg_edit.theme).theme()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -1046,16 +1045,16 @@ impl App {
         .align_y(Alignment::Center)
         .height(32);
         for (tab, label) in TABS {
-            let style = if self.tab == *tab {
-                button::primary
-            } else {
-                button::text
-            };
-            tabs = tabs.push(button(*label).style(style).on_press(Message::Tab(*tab)));
+            tabs = tabs.push(
+                button(*label)
+                    .padding([6, 16])
+                    .style(style::tab(self.tab == *tab))
+                    .on_press(Message::Tab(*tab)),
+            );
         }
         tabs = tabs.push(rule::vertical(1)).push(tip(
             button("Open web version")
-                .style(button::secondary)
+                .style(style::tonal)
                 .on_press(Message::OpenWeb),
             "The catalogue, in your browser",
         ));
@@ -1077,8 +1076,13 @@ impl App {
         }
 
         let page = column![
-            container(tabs).padding([6, 10]),
-            rule::horizontal(1),
+            container(
+                container(tabs)
+                    .padding([6, 12])
+                    .width(Length::Fill)
+                    .style(style::header)
+            )
+            .padding([8, 10]),
             container(body)
                 .padding(10)
                 .width(Length::Fill)
@@ -1123,11 +1127,11 @@ impl App {
                 text("Please confirm").size(18),
                 text(msg),
                 row![
-                    button(text("Yes").color(RED_ORANGE))
-                        .style(button::secondary)
+                    button("Yes")
+                        .style(style::danger)
                         .on_press(Message::Confirm(true)),
                     button("Cancel")
-                        .style(button::secondary)
+                        .style(style::tonal)
                         .on_press(Message::Confirm(false)),
                 ]
                 .spacing(8),
@@ -1136,7 +1140,7 @@ impl App {
         )
         .padding(16)
         .max_width(520)
-        .style(container::bordered_box);
+        .style(style::card);
         opaque(center(card).style(|_| container::background(Color::from_rgba(0.0, 0.0, 0.0, 0.5))))
     }
 
@@ -1163,12 +1167,12 @@ impl App {
         detected = detected
             .push(
                 button("Detect USB")
-                    .style(button::secondary)
+                    .style(style::tonal)
                     .on_press(Message::DetectUsb),
             )
             .push(
                 button("Scan Wi-Fi")
-                    .style(button::secondary)
+                    .style(style::tonal)
                     .on_press(Message::ScanWifi),
             );
         page = page.push(detected.wrap()).push(rule::horizontal(1));
@@ -1197,7 +1201,7 @@ impl App {
             form.push(form_row(
                 "Telescope drive",
                 row![
-                    text_input("", &self.scope.usb_path)
+                    input_field("", &self.scope.usb_path)
                         .on_input(Message::UsbPath)
                         .width(360),
                     self.browse_button(PathField::Usb),
@@ -1207,7 +1211,7 @@ impl App {
         } else {
             form.push(form_row(
                 "Host / IP",
-                text_input("", &self.scope.host)
+                input_field("", &self.scope.host)
                     .on_input(Message::Host)
                     .width(220),
             ))
@@ -1216,7 +1220,7 @@ impl App {
             .push(form_row(
                 "Download to",
                 row![
-                    text_input("", &self.scope.dest)
+                    input_field("", &self.scope.dest)
                         .on_input(Message::Dest)
                         .width(360),
                     self.browse_button(PathField::Dest),
@@ -1241,7 +1245,10 @@ impl App {
             ));
         page = page.push(form);
 
-        let mut actions = row![button("Connect & list files").on_press(Message::Scan)].spacing(8);
+        let mut actions = row![button("Connect & list files")
+            .style(style::primary)
+            .on_press(Message::Scan)]
+        .spacing(8);
         if self.scope.usb {
             let busy = self.scope_busy();
             let can_eject = !busy && !self.scope.usb_path.trim().is_empty();
@@ -1254,7 +1261,7 @@ impl App {
             };
             actions = actions.push(tip(
                 button("Eject telescope")
-                    .style(button::secondary)
+                    .style(style::tonal)
                     .on_press_maybe(can_eject.then_some(Message::Eject)),
                 hint,
             ));
@@ -1292,22 +1299,23 @@ impl App {
                     util::human_size(sel_size)
                 )),
                 button("All")
-                    .style(button::secondary)
+                    .style(style::tonal)
                     .on_press(Message::SelectAll),
                 button("None")
-                    .style(button::secondary)
+                    .style(style::tonal)
                     .on_press(Message::SelectNone),
                 button("Expand all")
-                    .style(button::secondary)
+                    .style(style::tonal)
                     .on_press(Message::ExpandAll),
                 button("Collapse all")
-                    .style(button::secondary)
+                    .style(style::tonal)
                     .on_press(Message::CollapseAll),
                 button("Download selected")
+                    .style(style::primary)
                     .on_press_maybe(any.then_some(Message::DownloadSelected)),
                 tip(
-                    button(text("Delete selected").color(RED_ORANGE))
-                        .style(button::secondary)
+                    button("Delete selected")
+                        .style(style::danger)
                         .on_press_maybe(any.then_some(Message::DeleteSelected)),
                     "Delete from the telescope without downloading",
                 ),
@@ -1407,7 +1415,7 @@ impl App {
                         RowKind::Folder { dir, open, .. } => {
                             let arrow = if open { "▾" } else { "▸" };
                             button(bold(format!("{arrow} {dir}")))
-                                .style(button::text)
+                                .style(style::ghost)
                                 .padding(0)
                                 .on_press(Message::ExpandFolder(dir))
                                 .into()
@@ -1431,7 +1439,7 @@ impl App {
 
     fn browse_button(&self, field: PathField) -> Element<'_, Message> {
         button("Browse…")
-            .style(button::secondary)
+            .style(style::tonal)
             .on_press_maybe((!self.picking).then_some(Message::Browse(field)))
             .into()
     }
@@ -1477,16 +1485,17 @@ impl App {
                     util::human_size(bytes)
                 )),
                 button("All")
-                    .style(button::secondary)
+                    .style(style::tonal)
                     .on_press(Message::LocalAll),
                 button("None")
-                    .style(button::secondary)
+                    .style(style::tonal)
                     .on_press(Message::LocalNone),
                 button("Refresh")
-                    .style(button::secondary)
+                    .style(style::tonal)
                     .on_press(Message::LocalRefresh),
                 tip(
                     button("Move selected to inbox")
+                        .style(style::primary)
                         .on_press_maybe(can_move.then_some(Message::MoveToInbox)),
                     "Then opens the web version's Load page",
                 ),
@@ -1573,7 +1582,7 @@ impl App {
                 name,
                 hint,
                 row![
-                    text_input("", &p.to_string_lossy())
+                    input_field("", &p.to_string_lossy())
                         .on_input(on_input)
                         .width(420),
                     self.browse_button(field),
@@ -1598,14 +1607,14 @@ impl App {
             form_row_tip(
                 "Inbox excludes",
                 "Folders with these names stay in the download folder when you send to the inbox; comma-separated",
-                text_input("", &self.inbox_exclude_text)
+                input_field("", &self.inbox_exclude_text)
                     .on_input(Message::ExcludeText)
                     .width(420),
             ),
             form_row_tip(
                 "Web version",
                 "Address of the web version that keeps the catalogue",
-                text_input("e.g. http://nas:8080", &c.web_url)
+                input_field("e.g. http://nas:8080", &c.web_url)
                     .on_input(Message::WebUrl)
                     .width(420),
             ),
@@ -1620,20 +1629,16 @@ impl App {
             ),
             form_row(
                 "Theme",
-                row![
-                    toggle("Dark", c.theme != "light", Message::SetTheme("dark")),
-                    toggle("Light", c.theme == "light", Message::SetTheme("light")),
-                ]
-                .spacing(4),
+                theme_picker(&c.theme),
             ),
             form_row(
                 "Seestar Wi-Fi",
                 row![
-                    text_input("", &c.seestar_host).on_input(Message::SeestarHost).width(160),
+                    input_field("", &c.seestar_host).on_input(Message::SeestarHost).width(160),
                     text("user"),
-                    text_input("", &c.seestar_username).on_input(Message::SeestarUser).width(90),
+                    input_field("", &c.seestar_username).on_input(Message::SeestarUser).width(90),
                     text("password"),
-                    text_input("", &c.seestar_password)
+                    input_field("", &c.seestar_password)
                         .on_input(Message::SeestarPass)
                         .secure(true)
                         .width(90),
@@ -1643,7 +1648,7 @@ impl App {
             ),
             form_row(
                 "DWARF Wi-Fi",
-                text_input("", &c.dwarf_host).on_input(Message::DwarfHost).width(160),
+                input_field("", &c.dwarf_host).on_input(Message::DwarfHost).width(160),
             ),
             form_row(
                 "Stacked results",
@@ -1653,7 +1658,9 @@ impl App {
             ),
             space().height(8),
             text(format!("Config file: {}", self.cfg.path.display())),
-            button("Save settings").on_press(Message::SaveSettings),
+            button("Save settings")
+                .style(style::primary)
+                .on_press(Message::SaveSettings),
         ]
         .spacing(10)
         .into()
@@ -1776,21 +1783,51 @@ fn bold<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
 /// A button that shows whether its option is the chosen one.
 fn toggle<'a>(label: impl text::IntoFragment<'a>, on: bool, msg: Message) -> Element<'a, Message> {
     button(text(label))
-        .style(if on {
-            button::primary
-        } else {
-            button::secondary
-        })
+        .style(if on { style::primary } else { style::tonal })
         .on_press(msg)
         .into()
+}
+
+/// A text field in the app's rounded style.
+fn input_field<'a>(placeholder: &str, value: &str) -> iced::widget::TextInput<'a, Message> {
+    text_input(placeholder, value).style(style::input)
+}
+
+/// A gradient swatch per theme, with its name under it.
+fn theme_picker<'a>(current: &str) -> Element<'a, Message> {
+    let chosen = Look::find(current);
+    let mut r = row![].spacing(14);
+    for look in style::LOOKS {
+        r = r.push(
+            column![
+                tip(
+                    button(space().width(28).height(28))
+                        .padding(0)
+                        .style(style::swatch(*look, *look == chosen))
+                        .on_press(Message::SetTheme(look.id)),
+                    if look.dark {
+                        "Dark theme"
+                    } else {
+                        "Light theme"
+                    },
+                ),
+                if *look == chosen {
+                    bold(look.label).size(12)
+                } else {
+                    weak(look.label).size(12)
+                },
+            ]
+            .spacing(4)
+            .align_x(Alignment::Center),
+        );
+    }
+    r.into()
 }
 
 fn tip<'a>(content: impl Into<Element<'a, Message>>, hint: &'a str) -> Element<'a, Message> {
     tooltip(
         content,
-        container(text(hint))
-            .padding(6)
-            .style(container::rounded_box),
+        container(text(hint)).padding(6).style(style::card),
         tooltip::Position::Bottom,
     )
     .into()
@@ -1837,7 +1874,7 @@ fn job_status_row<'a>(name: &str, done: usize, total: usize, msg: String) -> Ele
             .width(Length::Fill)
             .clip(true),
         button("Cancel")
-            .style(button::secondary)
+            .style(style::tonal)
             .on_press(Message::CancelJob(name.to_string())),
     ]
     .spacing(10)
@@ -1866,7 +1903,7 @@ fn log_tab<'a>() -> Element<'a, Message> {
         row![
             text(format!("{} lines", logging::count())),
             button("Clear")
-                .style(button::secondary)
+                .style(style::tonal)
                 .on_press(Message::ClearLog),
         ]
         .spacing(8)
