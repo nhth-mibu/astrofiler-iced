@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, "release/v*"]
     tags: ["v*"]
   pull_request:
 
@@ -89,7 +89,7 @@ jobs:
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/heads/release/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -99,7 +99,16 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      # Pushing a branch named release/vX.Y.Z publishes release vX.Y.Z and
+      # creates its tag at the pushed commit, same as pushing tag vX.Y.Z.
+      - name: Work out the release tag
+        id: tag
+        shell: bash
+        run: echo "name=${GITHUB_REF_NAME#release/}" >> "$GITHUB_OUTPUT"
+
       - name: Publish release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          target_commitish: ${{ github.sha }}
           files: artifacts/*
