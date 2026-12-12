@@ -1,7 +1,5 @@
-//! Desktop GUI (egui): downloads from smart telescopes into a local folder
+//! Desktop GUI (Iced): downloads from smart telescopes into a local folder
 //! and hands finished folders to the web version, which keeps the catalogue.
-
-mod picker;
 
 use crate::batch;
 use crate::config::Config;
@@ -10,11 +8,19 @@ use crate::progress::{JobState, Progress};
 use crate::telescope::{self, Found, Link, RemoteFile};
 use crate::util;
 use anyhow::Result;
-use eframe::egui::{self, Align2, Color32, RichText};
-use egui_extras::{Column, TableBuilder};
+use iced::futures::channel::oneshot;
+use iced::keyboard::{self, Modifiers};
+use iced::widget::{
+    button, center, checkbox, column, container, opaque, pick_list, progress_bar, row, rule,
+    scrollable, space, stack, table, text, text_input, tooltip, Column,
+};
+use iced::{
+    event, window, Alignment, Color, Element, Event, Font, Length, Subscription, Task, Theme,
+};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -22,32 +28,51 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+const BASE_SIZE: iced::Size = iced::Size::new(1400.0, 880.0);
+const ORANGE: Color = Color::from_rgb(230.0 / 255.0, 150.0 / 255.0, 60.0 / 255.0);
+const RED_ORANGE: Color = Color::from_rgb(230.0 / 255.0, 120.0 / 255.0, 60.0 / 255.0);
+const LOG_RED: Color = Color::from_rgb(230.0 / 255.0, 90.0 / 255.0, 90.0 / 255.0);
+const LOG_AMBER: Color = Color::from_rgb(230.0 / 255.0, 170.0 / 255.0, 60.0 / 255.0);
+
 pub fn run(cfg: Config) -> Result<()> {
-    let options = eframe::NativeOptions {
-        viewport: {
-            // The app id ties the window to astrofiler.desktop on Wayland; the
-            // icon is used on X11, Windows and macOS.
-            let vb = egui::ViewportBuilder::default()
-                .with_inner_size([1400.0, 880.0])
-                .with_min_inner_size([900.0, 600.0])
-                .with_title(concat!("AstroFiler ", env!("CARGO_PKG_VERSION")))
-                .with_app_id("astrofiler");
-            match eframe::icon_data::from_png_bytes(include_bytes!("../../assets/astrofiler.png")) {
-                Ok(icon) => vb.with_icon(icon),
-                Err(_) => vb,
-            }
-        },
+    let mut win = window::Settings {
+        size: BASE_SIZE,
+        min_size: Some(iced::Size::new(900.0, 600.0)),
+        icon: window::icon::from_file_data(include_bytes!("../../assets/astrofiler.png"), None)
+            .ok(),
         ..Default::default()
     };
-    eframe::run_native(
-        "AstroFiler",
-        options,
-        Box::new(|cc| Ok(Box::new(App::new(cc, cfg)))),
-    )
-    .map_err(|e| anyhow::anyhow!("GUI error: {e}"))
+    // The app id ties the window to astrofiler.desktop on Wayland.
+    #[cfg(target_os = "linux")]
+    {
+        win.platform_specific.application_id = "astrofiler".into();
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = &mut win;
+
+    iced::application(move || App::new(cfg.clone()), App::update, App::view)
+        .title(|_: &App| concat!("AstroFiler ", env!("CARGO_PKG_VERSION")).to_string())
+        .window(win)
+        .exit_on_close_request(false)
+        .subscription(App::subscription)
+        .theme(App::theme)
+        .scale_factor(App::scale)
+        .run()
+        .map_err(|e| anyhow::anyhow!("GUI error: {e}"))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Run blocking work on its own thread and await its result.
+fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> T + Send + 'static,
+) -> impl Future<Output = Option<T>> {
+    let (tx, rx) = oneshot::channel();
+    std::thread::spawn(move || {
+        tx.send(work()).ok();
+    });
+    async move { rx.await.ok() }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
     Telescopes,
     Inbox,
@@ -68,6 +93,95 @@ const MOVE_TO_INBOX: &str = "Move to inbox";
 const SCAN_TELESCOPE: &str = "Scanning telescope";
 const EJECT_TELESCOPE: &str = "Ejecting telescope";
 
+/// Folder fields that have a Browse… button.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathField {
+    Usb,
+    Dest,
+    CfgSource,
+    CfgInbox,
+}
+
+/// The interface-size choices offered in Settings.
+#[derive(Debug, Clone, PartialEq)]
+struct ScaleChoice {
+    value: &'static str,
+    label: String,
+}
+
+impl std::fmt::Display for ScaleChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+const SCALES: &[&str] = &["auto", "1", "1.25", "1.5", "1.75", "2", "2.5"];
+
+#[derive(Debug, Clone, Copy)]
+enum ZoomKey {
+    In,
+    Out,
+    Reset,
+}
+
+#[derive(Debug, Clone)]
+enum Message {
+    Tick,
+    Tab(Tab),
+    OpenWeb,
+    CancelJob(String),
+    Modifiers(Modifiers),
+    Zoom(ZoomKey),
+    AutoZoom(f32),
+    CloseRequested(window::Id),
+    Confirm(bool),
+    Browse(PathField),
+    Picked(PathField, Option<String>),
+    CfgPath(PathField, String),
+    // Telescopes
+    PickFound(usize),
+    DetectUsb,
+    ScanWifi,
+    SelectTelescope(usize),
+    SetUsb(bool),
+    UsbPath(String),
+    Host(String),
+    Dest(String),
+    IncludeStacked(bool),
+    DeleteAfter(bool),
+    Scan,
+    Eject,
+    SelectAll,
+    SelectNone,
+    ExpandAll,
+    CollapseAll,
+    DownloadSelected,
+    DeleteSelected,
+    ToggleFolder(usize, bool),
+    ToggleFile(usize, bool),
+    ExpandFolder(String),
+    // Inbox
+    LocalListed(u64, Vec<LocalEntry>),
+    LocalAll,
+    LocalNone,
+    LocalRefresh,
+    LocalToggle(PathBuf, bool),
+    MoveToInbox,
+    // Settings
+    ExcludeText(String),
+    WebUrl(String),
+    UiScale(ScaleChoice),
+    SetTheme(&'static str),
+    SeestarHost(String),
+    SeestarUser(String),
+    SeestarPass(String),
+    DwarfHost(String),
+    CfgIncludeStacked(bool),
+    SaveSettings,
+    // Log
+    ClearLog,
+}
+
 struct Job {
     name: String,
     state: Arc<JobState>,
@@ -85,16 +199,7 @@ enum Confirm {
         name: &'static str,
         path: PathBuf,
     },
-    QuitDuringJob,
-}
-
-/// A line of the telescope file list: a folder, or a file of an expanded folder.
-#[derive(Clone, Copy)]
-enum ScopeRow {
-    /// Index into the folder groups.
-    Folder(usize),
-    /// Index into the scanned files.
-    File(usize),
+    QuitDuringJob(window::Id),
 }
 
 struct ScopeUi {
@@ -102,8 +207,12 @@ struct ScopeUi {
     usb: bool,
     host: String,
     usb_path: String,
-    found: Arc<Mutex<Vec<Found>>>,
-    files: Arc<Mutex<Vec<RemoteFile>>>,
+    /// Written by background tasks; copied into `found` when they finish.
+    found_slot: Arc<Mutex<Vec<Found>>>,
+    found: Vec<Found>,
+    /// Written by background tasks; copied into `files` when they finish.
+    files_slot: Arc<Mutex<Vec<RemoteFile>>>,
+    files: Vec<RemoteFile>,
     selected: Vec<bool>,
     /// Telescope folders whose files are shown in the list.
     expanded: HashSet<String>,
@@ -115,8 +224,8 @@ struct ScopeUi {
 }
 
 /// A folder (or loose file) in the download folder.
-#[derive(Clone)]
-struct LocalEntry {
+#[derive(Debug, Clone)]
+pub struct LocalEntry {
     path: PathBuf,
     name: String,
     files: usize,
@@ -127,20 +236,21 @@ struct LocalEntry {
 
 pub struct App {
     cfg: Config,
-    allow_close: bool,
-    /// Zoom last applied from the interface-size setting (None = not yet).
-    applied_zoom: Option<f32>,
-    /// "Auto" interface size, worked out once the monitor size is known.
-    auto_zoom: Option<f32>,
+    /// Zoom worked out from the screen for the "auto" interface size.
+    auto_zoom: f32,
+    /// Ctrl +/- zoom on top of the interface-size setting.
+    key_zoom: f32,
+    modifiers: Modifiers,
     tab: Tab,
     status: String,
     jobs: Vec<Job>,
     confirm: Option<Confirm>,
-    picker: picker::FolderPicker,
+    /// A folder dialog is open (only one at a time).
+    picking: bool,
     scope: ScopeUi,
     /// What is in the download folder, and which of it is ticked.
-    local: Arc<Mutex<Vec<LocalEntry>>>,
-    local_gen: Arc<AtomicU64>,
+    local: Vec<LocalEntry>,
+    local_gen: u64,
     local_sel: HashSet<PathBuf>,
     /// Folder `local` was listed from (None = not listed yet).
     local_dir: Option<String>,
@@ -149,31 +259,42 @@ pub struct App {
     inbox_exclude_text: String,
 }
 
-impl App {
-    fn new(cc: &eframe::CreationContext, cfg: Config) -> Self {
-        cc.egui_ctx.global_style_mut(interaction_style);
-        cc.egui_ctx.set_visuals(if cfg.theme == "light" {
-            egui::Visuals::light()
-        } else {
-            egui::Visuals::dark()
+/// The folders of the scanned files, in order, with the indices of their files.
+fn group_files(files: &[RemoteFile]) -> Vec<(String, Vec<usize>)> {
+    let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+    let mut by_dir: HashMap<&str, usize> = HashMap::new();
+    for (i, f) in files.iter().enumerate() {
+        let dir = f.local_dir.as_str();
+        let g = *by_dir.entry(dir).or_insert_with(|| {
+            groups.push((dir.to_string(), Vec::new()));
+            groups.len() - 1
         });
+        groups[g].1.push(i);
+    }
+    groups
+}
+
+impl App {
+    fn new(cfg: Config) -> (Self, Task<Message>) {
         let inbox_exclude_text = cfg.inbox_exclude.join(", ");
         let mut app = App {
-            allow_close: false,
-            applied_zoom: None,
-            auto_zoom: None,
+            auto_zoom: 1.0,
+            key_zoom: 1.0,
+            modifiers: Modifiers::default(),
             tab: Tab::Telescopes,
             status: String::new(),
             jobs: Vec::new(),
             confirm: None,
-            picker: Default::default(),
+            picking: false,
             scope: ScopeUi {
                 telescope: 0,
                 usb: true,
                 host: telescope::all()[0].default_host(&cfg),
                 usb_path: String::new(),
-                found: Arc::new(Mutex::new(vec![])),
-                files: Arc::new(Mutex::new(vec![])),
+                found_slot: Arc::new(Mutex::new(vec![])),
+                found: vec![],
+                files_slot: Arc::new(Mutex::new(vec![])),
+                files: vec![],
                 selected: vec![],
                 expanded: HashSet::new(),
                 anchor: None,
@@ -181,8 +302,8 @@ impl App {
                 delete_after: false,
                 dest: cfg.source.to_string_lossy().into(),
             },
-            local: Arc::new(Mutex::new(vec![])),
-            local_gen: Arc::new(AtomicU64::new(0)),
+            local: vec![],
+            local_gen: 0,
             local_sel: HashSet::new(),
             local_dir: None,
             cfg_edit: cfg.clone(),
@@ -191,12 +312,93 @@ impl App {
         };
         // Offer USB telescopes straight away and automatically scan the first one.
         let usb = telescope::find_usb();
-        *lock(&app.scope.found) = usb.clone();
+        app.set_found(usb.clone());
         if let Some(f) = usb.first() {
             app.apply_found(f);
             app.start_scan();
         }
-        app
+        (app, Self::measure_screen())
+    }
+
+    /// Work out the "auto" interface size once the window and its monitor are known.
+    fn measure_screen() -> Task<Message> {
+        window::oldest().then(|id| {
+            let Some(id) = id else { return Task::none() };
+            window::monitor_size(id).then(move |monitor| {
+                window::scale_factor(id).map(move |native| {
+                    let Some(monitor) = monitor else {
+                        return Message::AutoZoom(1.0);
+                    };
+                    let physical_height = monitor.height * native;
+                    let wanted = ((physical_height / 1440.0) * 4.0).round() / 4.0;
+                    let zoom = (wanted.max(native) / native).clamp(1.0, 3.0);
+                    log::info!(
+                        "screen {:.0}px high, desktop scaling {:.0}%: auto interface size {:.0}%",
+                        physical_height,
+                        native * 100.0,
+                        zoom * 100.0
+                    );
+                    Message::AutoZoom(zoom)
+                })
+            })
+        })
+    }
+
+    fn setting_zoom(&self) -> f32 {
+        match self.cfg_edit.ui_scale.parse::<f32>() {
+            Ok(z) => z.clamp(0.75, 3.0),
+            Err(_) => self.auto_zoom,
+        }
+    }
+
+    fn scale(&self) -> f32 {
+        (self.setting_zoom() * self.key_zoom).clamp(0.5, 4.0)
+    }
+
+    fn theme(&self) -> Theme {
+        if self.cfg.theme == "light" {
+            Theme::Light
+        } else {
+            Theme::Dark
+        }
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        let events = event::listen_with(|event, status, _id| match event {
+            Event::Keyboard(keyboard::Event::ModifiersChanged(m)) => Some(Message::Modifiers(m)),
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(c),
+                modifiers,
+                ..
+            }) if modifiers.command() && status == event::Status::Ignored => match c.as_str() {
+                "+" | "=" => Some(Message::Zoom(ZoomKey::In)),
+                "-" => Some(Message::Zoom(ZoomKey::Out)),
+                "0" => Some(Message::Zoom(ZoomKey::Reset)),
+                _ => None,
+            },
+            _ => None,
+        });
+        let mut subs = vec![
+            events,
+            window::close_requests().map(Message::CloseRequested),
+        ];
+        if !self.jobs.is_empty() {
+            subs.push(iced::time::every(Duration::from_millis(100)).map(|_| Message::Tick));
+        }
+        Subscription::batch(subs)
+    }
+
+    fn set_found(&mut self, found: Vec<Found>) {
+        *lock(&self.scope.found_slot) = found.clone();
+        self.scope.found = found;
+    }
+
+    fn clear_files(&mut self) {
+        lock(&self.scope.files_slot).clear();
+        self.scope.files.clear();
+        self.scope.selected.clear();
+        self.scope.expanded.clear();
+        self.scope.anchor = None;
     }
 
     /// Run a task on a background thread.
@@ -233,11 +435,12 @@ impl App {
         });
     }
 
-    fn poll_jobs(&mut self, ctx: &egui::Context) {
+    fn poll_jobs(&mut self) -> Task<Message> {
         let (finished, running): (Vec<Job>, Vec<Job>) = std::mem::take(&mut self.jobs)
             .into_iter()
             .partition(|j| j.state.done.load(Ordering::SeqCst));
         self.jobs = running;
+        let mut task = Task::none();
         for job in finished {
             let result = lock(&job.state.result).take();
             let ok = matches!(result, Some(Ok(_)));
@@ -246,9 +449,11 @@ impl App {
                 Some(Err(e)) => format!("{} failed: {e}", job.name),
                 None => String::new(),
             };
+            // Background tasks leave their results in the shared slots.
+            self.scope.found = lock(&self.scope.found_slot).clone();
+            self.scope.files = lock(&self.scope.files_slot).clone();
             if job.name.ends_with(" telescope") {
-                let n = lock(&self.scope.files).len();
-                self.scope.selected = vec![false; n];
+                self.scope.selected = vec![false; self.scope.files.len()];
                 self.scope.anchor = None;
             }
             if job.name == EJECT_TELESCOPE && ok {
@@ -263,9 +468,13 @@ impl App {
                 self.open_web("/load");
             }
         }
-        if !self.jobs.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(100));
+        if self.scope.selected.len() != self.scope.files.len() {
+            self.scope.selected = vec![false; self.scope.files.len()];
         }
+        if self.tab == Tab::Inbox && self.local_dir.is_none() {
+            task = self.list_local();
+        }
+        task
     }
 
     /// Open a page of the web version in the browser.
@@ -297,194 +506,386 @@ impl App {
         }
     }
 
-    fn auto_zoom(&mut self, ctx: &egui::Context) -> f32 {
-        if let Some(z) = self.auto_zoom {
-            return z;
+    /// Show a folder dialog without blocking the window.
+    fn browse(&mut self, field: PathField) -> Task<Message> {
+        if self.picking {
+            return Task::none();
         }
-        let native = ctx.native_pixels_per_point().unwrap_or(1.0);
-        let Some(monitor) = ctx.input(|i| i.viewport().monitor_size) else {
-            return 1.0; // not known yet; try again next frame
+        let start = match field {
+            PathField::Usb => self.scope.usb_path.clone(),
+            PathField::Dest => self.scope.dest.clone(),
+            PathField::CfgSource => self.cfg_edit.source.to_string_lossy().into(),
+            PathField::CfgInbox => self.cfg_edit.inbox.to_string_lossy().into(),
         };
-        // Points x current pixels-per-point = physical pixels, whatever the zoom.
-        let physical_height = monitor.y * ctx.pixels_per_point();
-        let wanted = ((physical_height / 1440.0) * 4.0).round() / 4.0;
-        let zoom = (wanted.max(native) / native).clamp(1.0, 3.0);
-        log::info!(
-            "screen {:.0}px high, desktop scaling {:.0}%: auto interface size {:.0}%",
-            physical_height,
-            native * 100.0,
-            zoom * 100.0
-        );
-        self.auto_zoom = Some(zoom);
-        zoom
+        self.picking = true;
+        let mut dialog = rfd::AsyncFileDialog::new();
+        if Path::new(&start).is_dir() {
+            dialog = dialog.set_directory(&start);
+        }
+        Task::perform(
+            blocking(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .ok()
+                    .and_then(|rt| rt.block_on(dialog.pick_folder()))
+                    .map(|h| {
+                        // A folder picked through GNOME's network view is read
+                        // through the kernel mount of the share, if there is one.
+                        util::prefer_kernel_mount(h.path())
+                            .to_string_lossy()
+                            .into_owned()
+                    })
+            }),
+            move |chosen| Message::Picked(field, chosen.flatten()),
+        )
     }
 
-    fn wanted_zoom(&mut self, ctx: &egui::Context) -> f32 {
-        match self.cfg_edit.ui_scale.parse::<f32>() {
-            Ok(z) => z.clamp(0.75, 3.0),
-            Err(_) => self.auto_zoom(ctx),
-        }
-    }
-
-    /// Apply the interface-size setting when it (or the screen) changes;
-    /// Ctrl +/- zooming in between is left alone.
-    fn apply_ui_scale(&mut self, ctx: &egui::Context) {
-        let zoom = self.wanted_zoom(ctx);
-        if self.applied_zoom == Some(zoom) {
-            return;
-        }
-        let first = self.applied_zoom.is_none();
-        ctx.set_zoom_factor(zoom);
-        self.applied_zoom = Some(zoom);
-        if first && zoom > 1.0 {
-            // Grow the window with the interface, within the screen.
-            let mut size = egui::vec2(1400.0, 880.0) * zoom;
-            if let Some(m) = ctx.input(|i| i.viewport().monitor_size) {
-                size = size.min(m * 0.9);
+    fn update(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Tick => return self.poll_jobs(),
+            Message::Tab(tab) => {
+                self.tab = tab;
+                if tab == Tab::Inbox && self.local_dir.as_deref() != Some(self.scope.dest.as_str())
+                {
+                    return self.list_local();
+                }
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
-        }
-    }
-}
-
-impl eframe::App for App {
-    fn ui(&mut self, root: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = &root.ctx().clone();
-        self.poll_jobs(ctx);
-        self.apply_ui_scale(ctx);
-        if ctx.input(|i| i.viewport().close_requested())
-            && !self.jobs.is_empty()
-            && !self.allow_close
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm = Some(Confirm::QuitDuringJob);
-        }
-
-        egui::Panel::top("tabs").show(root, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.heading(RichText::new("🔭 AstroFiler").strong());
-                ui.label(RichText::new(concat!("v", env!("CARGO_PKG_VERSION"))).weak());
-                ui.separator();
-                for (tab, label) in TABS {
-                    if ui.selectable_label(self.tab == *tab, *label).clicked() {
-                        self.tab = *tab;
+            Message::OpenWeb => {
+                self.status.clear();
+                self.open_web("/");
+            }
+            Message::CancelJob(name) => {
+                if let Some(j) = self.jobs.iter().find(|j| j.name == name) {
+                    j.state.cancel.store(true, Ordering::SeqCst);
+                }
+            }
+            Message::Modifiers(m) => self.modifiers = m,
+            Message::Zoom(k) => {
+                self.key_zoom = match k {
+                    ZoomKey::In => (self.key_zoom * 1.1).min(3.0),
+                    ZoomKey::Out => (self.key_zoom / 1.1).max(0.3),
+                    ZoomKey::Reset => 1.0,
+                }
+            }
+            Message::AutoZoom(z) => {
+                let first = (self.auto_zoom - z).abs() > f32::EPSILON;
+                self.auto_zoom = z;
+                let zoom = self.setting_zoom();
+                if first && zoom > 1.0 {
+                    // Grow the window with the interface, within the screen.
+                    return window::oldest().then(move |id| match id {
+                        Some(id) => window::monitor_size(id).then(move |m| {
+                            let mut w = BASE_SIZE.width * zoom;
+                            let mut h = BASE_SIZE.height * zoom;
+                            if let Some(m) = m {
+                                w = w.min(m.width * 0.9);
+                                h = h.min(m.height * 0.9);
+                            }
+                            window::resize(id, iced::Size::new(w, h))
+                        }),
+                        None => Task::none(),
+                    });
+                }
+            }
+            Message::CloseRequested(id) => {
+                if self.jobs.is_empty() {
+                    return window::close(id);
+                }
+                self.confirm = Some(Confirm::QuitDuringJob(id));
+            }
+            Message::Confirm(yes) => {
+                let Some(c) = self.confirm.take() else {
+                    return Task::none();
+                };
+                if yes {
+                    match c {
+                        Confirm::DownloadWithDelete => self.start_download(true),
+                        Confirm::DeleteFromTelescope { folders, files } => {
+                            self.start_delete(folders, files)
+                        }
+                        Confirm::EjectTelescope { name, path } => self.start_eject(name, path),
+                        Confirm::QuitDuringJob(id) => {
+                            for job in &self.jobs {
+                                job.state.cancel.store(true, Ordering::SeqCst);
+                            }
+                            return window::close(id);
+                        }
                     }
                 }
-                ui.separator();
-                if ui
-                    .button("🌐 Open web version")
-                    .on_hover_text("The catalogue, in your browser")
-                    .clicked()
-                {
-                    self.status.clear();
-                    self.open_web("/");
+            }
+            Message::Browse(field) => return self.browse(field),
+            Message::CfgPath(field, s) => match field {
+                PathField::CfgSource => self.cfg_edit.source = PathBuf::from(s),
+                PathField::CfgInbox => self.cfg_edit.inbox = PathBuf::from(s),
+                _ => {}
+            },
+            Message::Picked(field, chosen) => {
+                self.picking = false;
+                let Some(p) = chosen else { return Task::none() };
+                match field {
+                    PathField::Usb => {
+                        if let Some(found) = telescope::identify_usb(Path::new(&p)) {
+                            self.apply_found(&found);
+                            self.start_scan();
+                        } else {
+                            self.scope.usb_path = p;
+                        }
+                    }
+                    PathField::Dest => self.scope.dest = p,
+                    PathField::CfgSource => self.cfg_edit.source = PathBuf::from(p),
+                    PathField::CfgInbox => self.cfg_edit.inbox = PathBuf::from(p),
                 }
-            });
-            ui.add_space(2.0);
-        });
+            }
 
-        egui::Panel::bottom("status").show(root, |ui| {
-            for job in &self.jobs {
-                let (done, total, msg) = job.state.snapshot();
-                if job_status_row(ui, &job.name, done, total, &msg).clicked() {
-                    job.state.cancel.store(true, Ordering::SeqCst);
+            // ---------------------------------------------------- Telescopes
+            Message::PickFound(i) => {
+                if let Some(f) = self.scope.found.get(i).cloned() {
+                    self.apply_found(&f);
+                    self.start_scan();
                 }
             }
-            if self.jobs.is_empty() {
-                ui.label(&self.status);
-            }
-        });
-
-        egui::CentralPanel::default().show(root, |ui| match self.tab {
-            Tab::Telescopes => self.telescopes_tab(ui),
-            Tab::Inbox => self.inbox_tab(ui, ctx),
-            Tab::Config => {
-                egui::ScrollArea::vertical().show(ui, |ui| self.config_tab(ui, ctx));
-            }
-            Tab::Log => log_tab(ui),
-        });
-
-        self.dialogs(ctx);
-    }
-}
-
-fn pick_detected_usb<'a>(
-    prev: &[Found],
-    current: &'a [Found],
-    current_usb_path: &str,
-) -> Option<&'a Found> {
-    let was_usb = |link: &Link| {
-        prev.iter()
-            .any(|p| matches!(&p.link, Link::Usb(_)) && &p.link == link)
-    };
-    if let Some(new_usb) = current
-        .iter()
-        .find(|f| matches!(&f.link, Link::Usb(_)) && !was_usb(&f.link))
-    {
-        return Some(new_usb);
-    }
-    if current.len() == 1 {
-        return Some(&current[0]);
-    }
-    let cur_trimmed = current_usb_path.trim();
-    if !cur_trimmed.is_empty() {
-        let cur_path = Path::new(cur_trimmed);
-        if let Some(existing) = current
-            .iter()
-            .find(|f| matches!(&f.link, Link::Usb(p) if p == cur_path))
-        {
-            return Some(existing);
-        }
-    }
-    current.first()
-}
-
-fn job_status_row(
-    ui: &mut egui::Ui,
-    name: &str,
-    done: usize,
-    total: usize,
-    msg: &str,
-) -> egui::Response {
-    ui.horizontal(|ui| {
-        ui.spinner();
-        ui.label(RichText::new(name).strong());
-        let frac = if total > 0 {
-            done as f32 / total as f32
-        } else {
-            0.0
-        };
-        ui.add(
-            egui::ProgressBar::new(frac)
-                .desired_width(260.0)
-                .text(if total > 0 {
-                    format!("{done}/{total}")
+            Message::DetectUsb => {
+                let prev = self.scope.found.clone();
+                let usb = telescope::find_usb();
+                self.set_found(usb.clone());
+                if let Some(chosen) = pick_detected_usb(&prev, &usb, &self.scope.usb_path) {
+                    let chosen = chosen.clone();
+                    self.apply_found(&chosen);
+                    self.start_scan();
                 } else {
-                    String::new()
-                }),
-        );
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let cancel = ui.button("Cancel");
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.add(egui::Label::new(msg).truncate());
-            });
-            cancel
-        })
-        .inner
-    })
-    .inner
-}
+                    self.status = "No USB telescope found".into();
+                    if self.scope.usb
+                        && !self.scope.usb_path.is_empty()
+                        && !Path::new(&self.scope.usb_path).is_dir()
+                    {
+                        self.scope.usb_path.clear();
+                        self.clear_files();
+                    }
+                }
+            }
+            Message::ScanWifi => {
+                let slot = self.scope.found_slot.clone();
+                self.spawn("Network scan", move |cfg, p| {
+                    let mut all = telescope::find_usb();
+                    for t in telescope::all() {
+                        all.extend(telescope::find_network(cfg, *t, p));
+                    }
+                    let n = all.len();
+                    *lock(&slot) = all;
+                    Ok(format!("{n} telescope(s) found"))
+                });
+            }
+            Message::SelectTelescope(i) => {
+                let scopes = telescope::all();
+                let Some(t) = scopes.get(i) else {
+                    return Task::none();
+                };
+                self.scope.telescope = i;
+                self.scope.host = t.default_host(&self.cfg);
+                if self.scope.usb {
+                    if let Some(f) = self
+                        .scope
+                        .found
+                        .iter()
+                        .find(|f| f.telescope.id() == t.id() && matches!(f.link, Link::Usb(_)))
+                        .cloned()
+                    {
+                        self.apply_found(&f);
+                        self.start_scan();
+                    }
+                }
+            }
+            Message::SetUsb(usb) => self.scope.usb = usb,
+            Message::UsbPath(s) => self.scope.usb_path = s,
+            Message::Host(s) => self.scope.host = s,
+            Message::Dest(s) => self.scope.dest = s,
+            Message::IncludeStacked(b) => self.scope.include_stacked = b,
+            Message::DeleteAfter(b) => self.scope.delete_after = b,
+            Message::Scan => self.start_scan(),
+            Message::Eject => {
+                let usb = self.scope.usb_path.trim();
+                if !usb.is_empty() && !self.scope_busy() {
+                    self.confirm = Some(Confirm::EjectTelescope {
+                        name: self.current_telescope().name(),
+                        path: PathBuf::from(usb),
+                    });
+                }
+            }
+            Message::SelectAll => self.scope.selected.iter_mut().for_each(|s| *s = true),
+            Message::SelectNone => self.scope.selected.iter_mut().for_each(|s| *s = false),
+            Message::ExpandAll => {
+                self.scope.expanded = group_files(&self.scope.files)
+                    .into_iter()
+                    .map(|(d, _)| d)
+                    .collect();
+            }
+            Message::CollapseAll => self.scope.expanded.clear(),
+            Message::DownloadSelected => {
+                if self.scope.selected.iter().any(|s| *s) {
+                    if self.scope.delete_after {
+                        self.confirm = Some(Confirm::DownloadWithDelete);
+                    } else {
+                        self.start_download(false);
+                    }
+                }
+            }
+            Message::DeleteSelected => {
+                // Only delete a whole folder (including previews) when stacked
+                // results are also shown; otherwise unlisted stacked files in
+                // that folder would be deleted with it.
+                let files = &self.scope.files;
+                let mut folders = Vec::new();
+                let mut single = Vec::new();
+                for (_, idx) in group_files(files) {
+                    let picked: Vec<usize> = idx
+                        .iter()
+                        .copied()
+                        .filter(|&i| self.scope.selected[i])
+                        .collect();
+                    let dir = files[idx[0]].path.rsplit_once('/').map(|(d, _)| d);
+                    match dir {
+                        Some(d) if self.scope.include_stacked && picked.len() == idx.len() => {
+                            folders.push(d.to_string())
+                        }
+                        _ => single.extend(picked.into_iter().map(|i| files[i].clone())),
+                    }
+                }
+                if !folders.is_empty() || !single.is_empty() {
+                    self.confirm = Some(Confirm::DeleteFromTelescope {
+                        folders,
+                        files: single,
+                    });
+                }
+            }
+            Message::ToggleFolder(g, on) => {
+                let groups = group_files(&self.scope.files);
+                if g < groups.len() {
+                    let range = match self.scope.anchor {
+                        Some(a) if self.modifiers.shift() => {
+                            let a = a.min(groups.len() - 1);
+                            a.min(g)..=a.max(g)
+                        }
+                        _ => g..=g,
+                    };
+                    for (_, idx) in &groups[range] {
+                        for &i in idx {
+                            self.scope.selected[i] = on;
+                        }
+                    }
+                    self.scope.anchor = Some(g);
+                }
+            }
+            Message::ToggleFile(i, on) => {
+                if let Some(s) = self.scope.selected.get_mut(i) {
+                    *s = on;
+                }
+            }
+            Message::ExpandFolder(dir) => {
+                if !self.scope.expanded.remove(&dir) {
+                    self.scope.expanded.insert(dir);
+                }
+            }
 
-fn interaction_style(s: &mut egui::Style) {
-    // Labels must not grab clicks, or table rows can't be selected.
-    s.interaction.selectable_labels = false;
-    // Panel dividers are easier to catch (the default is 5 px either side).
-    s.interaction.resize_grab_radius_side = 8.0;
-}
+            // ---------------------------------------------------- Inbox
+            Message::LocalListed(gen, entries) => {
+                if gen == self.local_gen {
+                    self.local = entries;
+                    let local = &self.local;
+                    self.local_sel
+                        .retain(|p| local.iter().any(|e| &e.path == p && !e.excluded));
+                }
+            }
+            Message::LocalAll => {
+                self.local_sel = self
+                    .local
+                    .iter()
+                    .filter(|e| !e.excluded)
+                    .map(|e| e.path.clone())
+                    .collect();
+            }
+            Message::LocalNone => self.local_sel.clear(),
+            Message::LocalRefresh => return self.list_local(),
+            Message::LocalToggle(p, on) => {
+                if on {
+                    self.local_sel.insert(p);
+                } else {
+                    self.local_sel.remove(&p);
+                }
+            }
+            Message::MoveToInbox => {
+                let picked: Vec<PathBuf> = self
+                    .local
+                    .iter()
+                    .filter(|e| self.local_sel.contains(&e.path))
+                    .map(|e| e.path.clone())
+                    .collect();
+                if !picked.is_empty() && !self.cfg.inbox.as_os_str().is_empty() {
+                    self.spawn(MOVE_TO_INBOX, move |cfg, p| {
+                        let r = batch::move_to_inbox(&picked, &cfg.inbox, &cfg.inbox_exclude, p)?;
+                        for f in &r.excluded {
+                            log::warn!("Not moved: {} (excluded in Settings)", f.display());
+                        }
+                        for f in &r.skipped {
+                            log::warn!("Not moved: {} (the inbox already has it)", f.display());
+                        }
+                        for (f, e) in &r.errors {
+                            log::warn!("Not moved: {} ({e})", f.display());
+                        }
+                        Ok(r.summary())
+                    });
+                }
+            }
 
-impl App {
+            // ---------------------------------------------------- Settings
+            Message::ExcludeText(s) => {
+                self.cfg_edit.inbox_exclude = s
+                    .split(',')
+                    .map(|n| n.trim().to_string())
+                    .filter(|n| !n.is_empty())
+                    .collect();
+                self.inbox_exclude_text = s;
+            }
+            Message::WebUrl(s) => self.cfg_edit.web_url = s,
+            Message::UiScale(c) => {
+                self.cfg_edit.ui_scale = c.value.to_string();
+                self.key_zoom = 1.0;
+            }
+            Message::SetTheme(t) => self.cfg_edit.theme = t.to_string(),
+            Message::SeestarHost(s) => self.cfg_edit.seestar_host = s,
+            Message::SeestarUser(s) => self.cfg_edit.seestar_username = s,
+            Message::SeestarPass(s) => self.cfg_edit.seestar_password = s,
+            Message::DwarfHost(s) => self.cfg_edit.dwarf_host = s,
+            Message::CfgIncludeStacked(b) => self.cfg_edit.include_stacked = b,
+            Message::SaveSettings => match self.cfg_edit.save() {
+                Ok(()) => {
+                    // The download folder follows the setting unless it was changed by hand.
+                    if self.scope.dest == self.cfg.source.to_string_lossy() {
+                        self.scope.dest = self.cfg_edit.source.to_string_lossy().into();
+                    }
+                    self.cfg = self.cfg_edit.clone();
+                    self.inbox_exclude_text = self.cfg.inbox_exclude.join(", ");
+                    // The excludes may have changed: list the download folder anew.
+                    self.local_dir = None;
+                    self.scope.include_stacked = self.cfg.include_stacked;
+                    self.status = "Settings saved".into();
+                }
+                Err(e) => self.status = format!("Could not save settings: {e:#}"),
+            },
+            Message::ClearLog => logging::clear(),
+        }
+        Task::none()
+    }
+
     // ------------------------------------------------------------ Telescopes
+
+    fn current_telescope(&self) -> &'static dyn telescope::Telescope {
+        let scopes = telescope::all();
+        scopes[self.scope.telescope.min(scopes.len() - 1)]
+    }
+
+    fn scope_busy(&self) -> bool {
+        self.jobs.iter().any(|j| j.name.ends_with(" telescope"))
+    }
 
     fn current_link(&self) -> Link {
         if self.scope.usb {
@@ -528,15 +929,11 @@ impl App {
             self.status = format!("{SCAN_TELESCOPE} is already running");
             return;
         }
-        lock(&self.scope.files).clear();
-        self.scope.selected.clear();
-        self.scope.expanded.clear();
-        self.scope.anchor = None;
+        self.clear_files();
 
-        let scopes = telescope::all();
-        let t = scopes[self.scope.telescope.min(scopes.len() - 1)];
+        let t = self.current_telescope();
         let link = self.current_link();
-        let slot = self.scope.files.clone();
+        let slot = self.scope.files_slot.clone();
         let stacked = self.scope.include_stacked;
         self.spawn(SCAN_TELESCOPE, move |cfg, p| {
             p.update(0, 0, &format!("Connecting to {} ({link})…", t.name()));
@@ -550,8 +947,8 @@ impl App {
     }
 
     fn start_eject(&mut self, name: &'static str, path: PathBuf) {
-        let files_slot = self.scope.files.clone();
-        let found_slot = self.scope.found.clone();
+        let files_slot = self.scope.files_slot.clone();
+        let found_slot = self.scope.found_slot.clone();
         self.spawn(EJECT_TELESCOPE, move |_cfg, p| {
             p.update(0, 0, &format!("Ejecting {name} ({})…", path.display()));
             telescope::eject_usb(&path)?;
@@ -564,429 +961,23 @@ impl App {
         });
     }
 
-    fn telescopes_tab(&mut self, ui: &mut egui::Ui) {
-        let scopes = telescope::all();
-        ui.heading("Download from a smart telescope");
-        ui.label("FITS files and DWARF session info (shotsInfo.json) are transferred — the telescope's JPG/PNG previews and thumbnails are skipped. They are saved in the telescope's own folders.");
-        ui.add_space(6.0);
-
-        let found = lock(&self.scope.found).clone();
-        let active_id = scopes[self.scope.telescope.min(scopes.len() - 1)].id();
-        let active_link = self.current_link();
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Detected:");
-            if found.is_empty() {
-                ui.weak("nothing yet");
-            }
-            for f in &found {
-                let is_active = f.telescope.id() == active_id && f.link == active_link;
-                if ui.selectable_label(is_active, &f.label).clicked() {
-                    self.apply_found(f);
-                    self.start_scan();
-                }
-            }
-            if ui.button("🔌 Detect USB").clicked() {
-                let prev = found.clone();
-                let usb = telescope::find_usb();
-                *lock(&self.scope.found) = usb.clone();
-                if let Some(chosen) = pick_detected_usb(&prev, &usb, &self.scope.usb_path) {
-                    self.apply_found(chosen);
-                    self.start_scan();
-                } else {
-                    self.status = "No USB telescope found".into();
-                    if self.scope.usb
-                        && !self.scope.usb_path.is_empty()
-                        && !Path::new(&self.scope.usb_path).is_dir()
-                    {
-                        self.scope.usb_path.clear();
-                        lock(&self.scope.files).clear();
-                        self.scope.selected.clear();
-                        self.scope.expanded.clear();
-                        self.scope.anchor = None;
-                    }
-                }
-            }
-            if ui.button("📡 Scan Wi-Fi").clicked() {
-                let slot = self.scope.found.clone();
-                self.spawn("Network scan", move |cfg, p| {
-                    let mut all = telescope::find_usb();
-                    for t in telescope::all() {
-                        all.extend(telescope::find_network(cfg, *t, p));
-                    }
-                    let n = all.len();
-                    *lock(&slot) = all;
-                    Ok(format!("{n} telescope(s) found"))
-                });
-            }
-        });
-        ui.separator();
-
-        egui::Grid::new("scope_grid")
-            .num_columns(2)
-            .spacing([12.0, 8.0])
-            .show(ui, |ui| {
-                ui.label("Telescope");
-                ui.horizontal(|ui| {
-                    for (i, t) in scopes.iter().enumerate() {
-                        if ui
-                            .selectable_value(&mut self.scope.telescope, i, t.name())
-                            .clicked()
-                        {
-                            self.scope.host = t.default_host(&self.cfg);
-                            if self.scope.usb {
-                                if let Some(f) = found.iter().find(|f| {
-                                    f.telescope.id() == t.id() && matches!(f.link, Link::Usb(_))
-                                }) {
-                                    self.apply_found(f);
-                                    self.start_scan();
-                                }
-                            }
-                        }
-                    }
-                });
-                ui.end_row();
-                ui.label("Connection");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut self.scope.usb, false, "Wi-Fi");
-                    ui.selectable_value(&mut self.scope.usb, true, "USB-C");
-                });
-                ui.end_row();
-                if self.scope.usb {
-                    ui.label("Telescope drive");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.scope.usb_path)
-                                .desired_width(360.0),
-                        );
-                        if ui.button("Browse…").clicked() {
-                            self.picker.open("usb", &self.scope.usb_path, ui.ctx());
-                        }
-                        if let Some(p) = self.picker.take("usb") {
-                            if let Some(found) = telescope::identify_usb(Path::new(&p)) {
-                                self.apply_found(&found);
-                                self.start_scan();
-                            } else {
-                                self.scope.usb_path = p;
-                            }
-                        }
-                    });
-                } else {
-                    ui.label("Host / IP");
-                    ui.add(egui::TextEdit::singleline(&mut self.scope.host).desired_width(220.0));
-                }
-                ui.end_row();
-                ui.label("Download to");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.scope.dest).desired_width(360.0));
-                    if ui.button("Browse…").clicked() {
-                        self.picker.open("dest", &self.scope.dest, ui.ctx());
-                    }
-                    if let Some(p) = self.picker.take("dest") {
-                        self.scope.dest = p;
-                    }
-                });
-                ui.end_row();
-                ui.label("Options");
-                ui.vertical(|ui| {
-                    ui.checkbox(
-                        &mut self.scope.include_stacked,
-                        "Include the telescope's own stacked results",
-                    );
-                    ui.checkbox(
-                        &mut self.scope.delete_after,
-                        RichText::new("Delete from telescope after download")
-                            .color(Color32::from_rgb(230, 150, 60)),
-                    );
-                });
-                ui.end_row();
-            });
-
-        let t = scopes[self.scope.telescope.min(scopes.len() - 1)];
-        let scope_busy = self.jobs.iter().any(|j| j.name.ends_with(" telescope"));
-        let usb_trim = self.scope.usb_path.trim().to_string();
-        ui.horizontal(|ui| {
-            if ui.button("🔍 Connect & list files").clicked() {
-                self.start_scan();
-            }
-            if self.scope.usb {
-                let can_eject = !scope_busy && !usb_trim.is_empty();
-                let resp = ui
-                    .add_enabled(can_eject, egui::Button::new("⏏ Eject telescope"))
-                    .on_hover_text("Safely unmount and eject the USB telescope drive")
-                    .on_disabled_hover_text(if scope_busy {
-                        "Wait for the running telescope task to finish first"
-                    } else {
-                        "Select or detect a USB telescope drive first"
-                    });
-                if resp.clicked() {
-                    self.confirm = Some(Confirm::EjectTelescope {
-                        name: t.name(),
-                        path: PathBuf::from(&usb_trim),
-                    });
-                }
-            }
-        });
-
-        let files = lock(&self.scope.files).clone();
-        if self.scope.selected.len() != files.len() {
-            self.scope.selected = vec![false; files.len()];
-        }
-        if files.is_empty() {
-            return;
-        }
-        ui.separator();
-        // One row per folder, as laid out on the telescope; its files are
-        // listed underneath when expanded.
-        let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
-        let mut by_dir: HashMap<&str, usize> = HashMap::new();
-        for (i, f) in files.iter().enumerate() {
-            let dir = f.local_dir.as_str();
-            let g = *by_dir.entry(dir).or_insert_with(|| {
-                groups.push((dir, Vec::new()));
-                groups.len() - 1
-            });
-            groups[g].1.push(i);
-        }
-        let mut rows: Vec<ScopeRow> = Vec::new();
-        for (g, (dir, idx)) in groups.iter().enumerate() {
-            rows.push(ScopeRow::Folder(g));
-            if self.scope.expanded.contains(*dir) {
-                rows.extend(idx.iter().map(|&i| ScopeRow::File(i)));
-            }
-        }
-
-        let sel_n = self.scope.selected.iter().filter(|s| **s).count();
-        let sel_folders = groups
-            .iter()
-            .filter(|(_, idx)| idx.iter().any(|&i| self.scope.selected[i]))
-            .count();
-        let sel_size: u64 = files
-            .iter()
-            .zip(&self.scope.selected)
-            .filter(|(_, s)| **s)
-            .map(|(f, _)| f.size)
-            .sum();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!(
-                "{sel_folders} of {} folders, {sel_n} of {} files selected ({})",
-                groups.len(),
-                files.len(),
-                util::human_size(sel_size)
-            ));
-            if ui.button("All").clicked() {
-                self.scope.selected.iter_mut().for_each(|s| *s = true);
-            }
-            if ui.button("None").clicked() {
-                self.scope.selected.iter_mut().for_each(|s| *s = false);
-            }
-            if ui.button("Expand all").clicked() {
-                self.scope.expanded = groups.iter().map(|(d, _)| d.to_string()).collect();
-            }
-            if ui.button("Collapse all").clicked() {
-                self.scope.expanded.clear();
-            }
-            if ui
-                .add_enabled(
-                    sel_n > 0,
-                    egui::Button::new(RichText::new("⬇ Download selected").strong()),
-                )
-                .clicked()
-            {
-                if self.scope.delete_after {
-                    self.confirm = Some(Confirm::DownloadWithDelete);
-                } else {
-                    self.start_download(false);
-                }
-            }
-            if ui
-                .add_enabled(
-                    sel_n > 0,
-                    egui::Button::new(
-                        RichText::new("🗑 Delete selected").color(Color32::from_rgb(230, 120, 60)),
-                    ),
-                )
-                .on_hover_text("Delete from the telescope without downloading")
-                .clicked()
-            {
-                // Only delete a whole folder (including previews) when stacked
-                // results are also shown; otherwise unlisted stacked files in
-                // that folder would be deleted with it.
-                let mut folders = Vec::new();
-                let mut single = Vec::new();
-                for (_, idx) in &groups {
-                    let picked: Vec<usize> = idx
-                        .iter()
-                        .copied()
-                        .filter(|&i| self.scope.selected[i])
-                        .collect();
-                    let dir = files[idx[0]].path.rsplit_once('/').map(|(d, _)| d);
-                    match dir {
-                        Some(d) if self.scope.include_stacked && picked.len() == idx.len() => {
-                            folders.push(d.to_string())
-                        }
-                        _ => single.extend(picked.into_iter().map(|i| files[i].clone())),
-                    }
-                }
-                self.confirm = Some(Confirm::DeleteFromTelescope {
-                    folders,
-                    files: single,
-                });
-            }
-            ui.weak("Shift-click a folder's checkbox to tick a range.");
-        });
-        TableBuilder::new(ui)
-            .striped(true)
-            .column(Column::exact(24.0))
-            .column(
-                Column::initial(460.0)
-                    .at_least(160.0)
-                    .clip(true)
-                    .resizable(true),
-            )
-            .column(Column::initial(80.0).clip(true))
-            .column(Column::initial(80.0).clip(true))
-            .column(
-                Column::initial(150.0)
-                    .at_least(110.0)
-                    .clip(true)
-                    .resizable(true),
-            )
-            .column(Column::remainder().clip(true))
-            .header(20.0, |mut h| {
-                for l in ["", "Folder / file", "Files", "Size", "Date", "Kind"] {
-                    h.col(|ui| {
-                        ui.strong(l);
-                    });
-                }
-            })
-            .body(|body| {
-                body.rows(20.0, rows.len(), |mut row| match rows[row.index()] {
-                    ScopeRow::Folder(g) => {
-                        let (dir, idx) = &groups[g];
-                        let n_sel = idx.iter().filter(|&&i| self.scope.selected[i]).count();
-                        row.col(|ui| {
-                            let mut on = n_sel == idx.len();
-                            let partly = n_sel > 0 && !on;
-                            if ui
-                                .add(egui::Checkbox::without_text(&mut on).indeterminate(partly))
-                                .clicked()
-                            {
-                                let range = match self.scope.anchor {
-                                    Some(a) if ui.input(|i| i.modifiers.shift) => {
-                                        let a = a.min(groups.len() - 1);
-                                        a.min(g)..=a.max(g)
-                                    }
-                                    _ => g..=g,
-                                };
-                                for (_, idx) in &groups[range] {
-                                    for &i in idx {
-                                        self.scope.selected[i] = on;
-                                    }
-                                }
-                                self.scope.anchor = Some(g);
-                            }
-                        });
-                        row.col(|ui| {
-                            let open = self.scope.expanded.contains(*dir);
-                            let arrow = if open { "⏷" } else { "⏵" };
-                            let label = RichText::new(format!("{arrow} 📁 {dir}")).strong();
-                            if ui.selectable_label(false, label).clicked() {
-                                if open {
-                                    self.scope.expanded.remove(*dir);
-                                } else {
-                                    self.scope.expanded.insert(dir.to_string());
-                                }
-                            }
-                        });
-                        row.col(|ui| {
-                            ui.label(if n_sel == idx.len() {
-                                idx.len().to_string()
-                            } else {
-                                format!("{n_sel} / {}", idx.len())
-                            });
-                        });
-                        row.col(|ui| {
-                            let size: u64 = idx.iter().map(|&i| files[i].size).sum();
-                            ui.label(util::human_size(size));
-                        });
-                        row.col(|ui| {
-                            // Date range of the folder's files.
-                            let mut dates: Vec<_> =
-                                idx.iter().filter_map(|&i| files[i].mtime).collect();
-                            dates.sort();
-                            match (dates.first(), dates.last()) {
-                                (Some(&first), Some(&last)) if first != last => {
-                                    ui.label(format!(
-                                        "{} – {}",
-                                        telescope::format_mtime(first),
-                                        telescope::format_mtime(last)
-                                    ));
-                                }
-                                (Some(&only), _) => {
-                                    ui.label(telescope::format_mtime(only));
-                                }
-                                _ => {
-                                    ui.weak("—");
-                                }
-                            }
-                        });
-                        row.col(|ui| {
-                            let mut kinds: Vec<&str> = Vec::new();
-                            for &i in idx {
-                                if !kinds.contains(&files[i].kind) {
-                                    kinds.push(files[i].kind);
-                                }
-                            }
-                            ui.label(kinds.join(", "));
-                        });
-                    }
-                    ScopeRow::File(i) => {
-                        let f = &files[i];
-                        row.col(|ui| {
-                            ui.checkbox(&mut self.scope.selected[i], "");
-                        });
-                        row.col(|ui| {
-                            ui.horizontal(|ui| {
-                                ui.add_space(34.0);
-                                ui.label(&f.name);
-                            });
-                        });
-                        row.col(|_| {});
-                        row.col(|ui| {
-                            ui.label(util::human_size(f.size));
-                        });
-                        row.col(|ui| match f.date() {
-                            Some(d) => {
-                                ui.label(d);
-                            }
-                            None => {
-                                ui.weak("—");
-                            }
-                        });
-                        row.col(|ui| {
-                            ui.label(f.kind);
-                        });
-                    }
-                });
-            });
-    }
-
     fn start_download(&mut self, delete: bool) {
-        let files: Vec<RemoteFile> = lock(&self.scope.files)
+        let files: Vec<RemoteFile> = self
+            .scope
+            .files
             .iter()
             .zip(&self.scope.selected)
             .filter(|(_, s)| **s)
             .map(|(f, _)| f.clone())
             .collect();
-        let scopes = telescope::all();
-        let t = scopes[self.scope.telescope.min(scopes.len() - 1)];
+        let t = self.current_telescope();
         let link = if self.scope.usb {
             Link::Usb(PathBuf::from(&self.scope.usb_path))
         } else {
             Link::Network(self.scope.host.clone())
         };
         let dest = PathBuf::from(&self.scope.dest);
-        let slot = self.scope.files.clone();
+        let slot = self.scope.files_slot.clone();
         let stacked = self.scope.include_stacked;
         self.spawn("Downloading from telescope", move |cfg, p| {
             let mut s = telescope::connect(cfg, t, &link)?;
@@ -1003,15 +994,14 @@ impl App {
     }
 
     fn start_delete(&mut self, folders: Vec<String>, files: Vec<RemoteFile>) {
-        let scopes = telescope::all();
-        let t = scopes[self.scope.telescope.min(scopes.len() - 1)];
+        let t = self.current_telescope();
         let link = if self.scope.usb {
             Link::Usb(PathBuf::from(&self.scope.usb_path))
         } else {
             Link::Network(self.scope.host.clone())
         };
         let stacked = self.scope.include_stacked;
-        let slot = self.scope.files.clone();
+        let slot = self.scope.files_slot.clone();
         self.spawn("Deleting from telescope", move |cfg, p| {
             let mut s = telescope::connect(cfg, t, &link)?;
             let r = s.delete(&folders, &files, p);
@@ -1029,332 +1019,82 @@ impl App {
     // ------------------------------------------------------------ Inbox
 
     /// List the download folder in the background.
-    fn list_local(&mut self, ctx: &egui::Context) {
+    fn list_local(&mut self) -> Task<Message> {
         let dir = self.scope.dest.clone();
         self.local_dir = Some(dir.clone());
-        let gen = self.local_gen.fetch_add(1, Ordering::SeqCst) + 1;
-        let (slot, gen_counter, ctx, exclude) = (
-            self.local.clone(),
-            self.local_gen.clone(),
-            ctx.clone(),
-            self.cfg.inbox_exclude.clone(),
-        );
-        std::thread::spawn(move || {
-            let mut entries: Vec<LocalEntry> = std::fs::read_dir(&dir)
-                .into_iter()
-                .flatten()
-                .filter_map(|e| e.ok())
-                .map(|e| e.path())
-                .filter(|p| {
-                    !p.file_name()
-                        .is_some_and(|n| n.to_string_lossy().starts_with('.'))
-                })
-                .filter_map(|path| {
-                    let (mut files, mut bytes) = (0, 0);
-                    for f in walkdir::WalkDir::new(&path)
-                        .into_iter()
-                        .filter_map(|e| e.ok())
-                        .filter(|e| e.file_type().is_file())
-                    {
-                        files += 1;
-                        bytes += f.metadata().map(|m| m.len()).unwrap_or(0);
-                    }
-                    let name = path.file_name()?.to_string_lossy().into_owned();
-                    Some(LocalEntry {
-                        name: name.clone(),
-                        path,
-                        files,
-                        bytes,
-                        excluded: exclude.iter().any(|x| x == &name),
-                    })
-                })
-                .collect();
-            entries.sort_by_key(|e| e.name.to_lowercase());
-            if gen_counter.load(Ordering::SeqCst) == gen {
-                *lock(&slot) = entries;
-                ctx.request_repaint();
-            }
-        });
+        self.local_gen += 1;
+        let gen = self.local_gen;
+        let exclude = self.cfg.inbox_exclude.clone();
+        Task::perform(
+            blocking(move || list_folder(&dir, &exclude)),
+            move |entries| Message::LocalListed(gen, entries.unwrap_or_default()),
+        )
     }
 
-    fn inbox_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if self.local_dir.as_deref() != Some(self.scope.dest.as_str()) {
-            self.list_local(ctx);
-        }
-        let entries = lock(&self.local).clone();
-        self.local_sel
-            .retain(|p| entries.iter().any(|e| &e.path == p && !e.excluded));
-        let inbox = self.cfg.inbox.clone();
-        let inbox_set = !inbox.as_os_str().is_empty();
+    // ------------------------------------------------------------ View
 
-        ui.heading("Send to the web version");
-        ui.label(format!(
-            "What is in the download folder {}. Move the folders you are done with to the inbox, \
-             where the web version files them into the repository.",
-            self.scope.dest
+    fn view(&self) -> Element<'_, Message> {
+        let mut tabs = row![
+            text("AstroFiler").size(22).font(Font {
+                weight: iced::font::Weight::Bold,
+                ..Font::DEFAULT
+            }),
+            weak(concat!("v", env!("CARGO_PKG_VERSION"))),
+            rule::vertical(1),
+        ]
+        .spacing(10)
+        .align_y(Alignment::Center)
+        .height(32);
+        for (tab, label) in TABS {
+            let style = if self.tab == *tab {
+                button::primary
+            } else {
+                button::text
+            };
+            tabs = tabs.push(button(*label).style(style).on_press(Message::Tab(*tab)));
+        }
+        tabs = tabs.push(rule::vertical(1)).push(tip(
+            button("Open web version")
+                .style(button::secondary)
+                .on_press(Message::OpenWeb),
+            "The catalogue, in your browser",
         ));
-        if inbox_set {
-            ui.label(format!("Inbox: {}", inbox.display()));
-        } else {
-            ui.label(
-                RichText::new("Set the inbox folder in Settings first.")
-                    .color(Color32::from_rgb(230, 150, 60)),
-            );
+
+        let body: Element<'_, Message> = match self.tab {
+            Tab::Telescopes => self.telescopes_tab(),
+            Tab::Inbox => self.inbox_tab(),
+            Tab::Config => scrollable(self.config_tab()).height(Length::Fill).into(),
+            Tab::Log => log_tab(),
+        };
+
+        let mut status = Column::new().spacing(4);
+        for job in &self.jobs {
+            let (done, total, msg) = job.state.snapshot();
+            status = status.push(job_status_row(&job.name, done, total, msg));
         }
-        if !self.cfg.inbox_exclude.is_empty() {
-            ui.weak(format!(
-                "Kept in the download folder: anything named {} (change in Settings).",
-                self.cfg.inbox_exclude.join(", ")
-            ));
+        if self.jobs.is_empty() {
+            status = status.push(text(self.status.clone()));
         }
-        ui.add_space(6.0);
 
-        let bytes: u64 = entries
-            .iter()
-            .filter(|e| self.local_sel.contains(&e.path))
-            .map(|e| e.bytes)
-            .sum();
-        ui.horizontal_wrapped(|ui| {
-            ui.label(format!(
-                "{} of {} selected ({})",
-                self.local_sel.len(),
-                entries.len(),
-                util::human_size(bytes)
-            ));
-            if ui.button("All").clicked() {
-                self.local_sel = entries
-                    .iter()
-                    .filter(|e| !e.excluded)
-                    .map(|e| e.path.clone())
-                    .collect();
-            }
-            if ui.button("None").clicked() {
-                self.local_sel.clear();
-            }
-            if ui.button("Refresh").clicked() {
-                self.list_local(ctx);
-            }
-            if ui
-                .add_enabled(
-                    inbox_set && !self.local_sel.is_empty(),
-                    egui::Button::new(RichText::new("📤 Move selected to inbox").strong()),
-                )
-                .on_hover_text("Then opens the web version's Load page")
-                .clicked()
-            {
-                let picked: Vec<PathBuf> = entries
-                    .iter()
-                    .filter(|e| self.local_sel.contains(&e.path))
-                    .map(|e| e.path.clone())
-                    .collect();
-                self.spawn(MOVE_TO_INBOX, move |cfg, p| {
-                    let r = batch::move_to_inbox(&picked, &cfg.inbox, &cfg.inbox_exclude, p)?;
-                    for f in &r.excluded {
-                        log::warn!("Not moved: {} (excluded in Settings)", f.display());
-                    }
-                    for f in &r.skipped {
-                        log::warn!("Not moved: {} (the inbox already has it)", f.display());
-                    }
-                    for (f, e) in &r.errors {
-                        log::warn!("Not moved: {} ({e})", f.display());
-                    }
-                    Ok(r.summary())
-                });
-            }
-        });
-        ui.separator();
+        let page = column![
+            container(tabs).padding([6, 10]),
+            rule::horizontal(1),
+            container(body)
+                .padding(10)
+                .width(Length::Fill)
+                .height(Length::Fill),
+            rule::horizontal(1),
+            container(status).padding([4, 10]).width(Length::Fill),
+        ];
 
-        TableBuilder::new(ui)
-            .striped(true)
-            .column(Column::auto())
-            .column(Column::initial(520.0).clip(true))
-            .column(Column::initial(70.0))
-            .column(Column::remainder())
-            .header(20.0, |mut h| {
-                for l in ["", "Folder", "Files", "Size"] {
-                    h.col(|ui| {
-                        ui.strong(l);
-                    });
-                }
-            })
-            .body(|body| {
-                body.rows(20.0, entries.len(), |mut row| {
-                    let e = &entries[row.index()];
-                    row.col(|ui| {
-                        if e.excluded {
-                            ui.weak("excluded");
-                        } else {
-                            let mut on = self.local_sel.contains(&e.path);
-                            if ui.checkbox(&mut on, "").changed() {
-                                if on {
-                                    self.local_sel.insert(e.path.clone());
-                                } else {
-                                    self.local_sel.remove(&e.path);
-                                }
-                            }
-                        }
-                    });
-                    row.col(|ui| {
-                        if e.excluded {
-                            ui.weak(&e.name);
-                        } else {
-                            ui.label(&e.name);
-                        }
-                    });
-                    row.col(|ui| {
-                        ui.label(e.files.to_string());
-                    });
-                    row.col(|ui| {
-                        ui.label(util::human_size(e.bytes));
-                    });
-                });
-            });
-    }
-
-    // ------------------------------------------------------------ Config
-
-    fn config_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let auto = self.auto_zoom(ctx);
-        let c = &mut self.cfg_edit;
-        let exclude_text = &mut self.inbox_exclude_text;
-        let picker = &mut self.picker;
-        egui::Grid::new("cfg")
-            .num_columns(3)
-            .spacing([12.0, 8.0])
-            .show(ui, |ui| {
-                let mut path_row = |ui: &mut egui::Ui,
-                                    key: &'static str,
-                                    label: &str,
-                                    hint: &str,
-                                    p: &mut PathBuf| {
-                    ui.label(label).on_hover_text(hint);
-                    let mut s = p.to_string_lossy().to_string();
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut s).desired_width(420.0))
-                        .changed()
-                    {
-                        *p = PathBuf::from(&s);
-                    }
-                    if ui.button("Browse…").clicked() {
-                        picker.open(key, &s, ui.ctx());
-                    }
-                    if let Some(x) = picker.take(key) {
-                        *p = PathBuf::from(x);
-                    }
-                    ui.end_row();
-                };
-                path_row(
-                    ui,
-                    "cfg_source",
-                    "Download folder",
-                    "Where telescope downloads are saved on this computer",
-                    &mut c.source,
-                );
-                path_row(
-                    ui,
-                    "cfg_inbox",
-                    "Inbox folder",
-                    "The web version's incoming folder as this computer sees it, e.g. on the mounted NAS share",
-                    &mut c.inbox,
-                );
-                ui.label("Inbox excludes")
-                    .on_hover_text("Folders with these names stay in the download folder when you send to the inbox; comma-separated");
-                if ui
-                    .add(egui::TextEdit::singleline(exclude_text).desired_width(420.0))
-                    .changed()
-                {
-                    c.inbox_exclude = exclude_text
-                        .split(',')
-                        .map(|n| n.trim().to_string())
-                        .filter(|n| !n.is_empty())
-                        .collect();
-                }
-                ui.end_row();
-                ui.label("Web version")
-                    .on_hover_text("Address of the web version that keeps the catalogue");
-                ui.add(
-                    egui::TextEdit::singleline(&mut c.web_url)
-                        .hint_text("e.g. http://nas:8080")
-                        .desired_width(420.0),
-                );
-                ui.end_row();
-                ui.label("Interface size");
-                ui.horizontal(|ui| {
-                    let label = |v: &str| match v.parse::<f32>() {
-                        Ok(z) => format!("{:.0}%", z * 100.0),
-                        Err(_) => format!("Auto ({:.0}%)", auto * 100.0),
-                    };
-                    egui::ComboBox::from_id_salt("ui_scale")
-                        .selected_text(label(&c.ui_scale))
-                        .show_ui(ui, |ui| {
-                            for v in ["auto", "1", "1.25", "1.5", "1.75", "2", "2.5"] {
-                                ui.selectable_value(&mut c.ui_scale, v.to_string(), label(v));
-                            }
-                        });
-                    ui.weak("Auto follows your screen resolution and desktop scaling. Ctrl +/- zooms, Ctrl 0 resets.");
-                });
-                ui.end_row();
-                ui.label("Theme");
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut c.theme, "dark".to_string(), "Dark");
-                    ui.selectable_value(&mut c.theme, "light".to_string(), "Light");
-                });
-                ui.end_row();
-                ui.label("Seestar Wi-Fi");
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut c.seestar_host).desired_width(160.0));
-                    ui.label("user");
-                    ui.add(egui::TextEdit::singleline(&mut c.seestar_username).desired_width(80.0));
-                    ui.label("password");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut c.seestar_password)
-                            .password(true)
-                            .desired_width(80.0),
-                    );
-                });
-                ui.end_row();
-                ui.label("DWARF Wi-Fi");
-                ui.add(egui::TextEdit::singleline(&mut c.dwarf_host).desired_width(160.0));
-                ui.end_row();
-                ui.label("Stacked results");
-                ui.checkbox(
-                    &mut c.include_stacked,
-                    "Download the telescopes' own stacked results by default",
-                );
-                ui.end_row();
-            });
-        ui.add_space(8.0);
-        ui.label(format!("Config file: {}", self.cfg.path.display()));
-        if ui.button("💾 Save settings").clicked() {
-            match self.cfg_edit.save() {
-                Ok(()) => {
-                    // The download folder follows the setting unless it was changed by hand.
-                    if self.scope.dest == self.cfg.source.to_string_lossy() {
-                        self.scope.dest = self.cfg_edit.source.to_string_lossy().into();
-                    }
-                    self.cfg = self.cfg_edit.clone();
-                    self.inbox_exclude_text = self.cfg.inbox_exclude.join(", ");
-                    // The excludes may have changed: list the download folder anew.
-                    self.local_dir = None;
-                    ctx.global_style_mut(interaction_style);
-                    ctx.set_visuals(if self.cfg.theme == "light" {
-                        egui::Visuals::light()
-                    } else {
-                        egui::Visuals::dark()
-                    });
-                    self.scope.include_stacked = self.cfg.include_stacked;
-                    self.status = "Settings saved".into();
-                }
-                Err(e) => self.status = format!("Could not save settings: {e:#}"),
-            }
+        match &self.confirm {
+            Some(c) => stack![page, self.dialog(c)].into(),
+            None => page.into(),
         }
     }
 
-    // ------------------------------------------------------------ Dialogs
-
-    fn dialogs(&mut self, ctx: &egui::Context) {
-        let Some(confirm) = &self.confirm else { return };
-        let text = match confirm {
+    fn dialog<'a>(&self, confirm: &Confirm) -> Element<'a, Message> {
+        let msg = match confirm {
             Confirm::DownloadWithDelete => "Files will be DELETED from the telescope once they are downloaded completely. Continue?".to_string(),
             Confirm::DeleteFromTelescope { folders, files } => {
                 let mut what = Vec::new();
@@ -1376,136 +1116,774 @@ impl App {
                 "Safely eject {name} ({})? Make sure you are finished with the telescope.",
                 path.display()
             ),
-            Confirm::QuitDuringJob => "A task is still running. Quit anyway? Work finished so far is kept.".to_string(),
+            Confirm::QuitDuringJob(_) => "A task is still running. Quit anyway? Work finished so far is kept.".to_string(),
         };
-        let mut answer = None;
-        egui::Window::new("Please confirm")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| {
-                ui.label(text);
-                ui.horizontal(|ui| {
-                    if ui
-                        .button(RichText::new("Yes").color(Color32::from_rgb(230, 120, 60)))
-                        .clicked()
-                    {
-                        answer = Some(true);
-                    }
-                    if ui.button("Cancel").clicked() {
-                        answer = Some(false);
-                    }
-                });
-            });
-        match answer {
-            Some(true) => match self.confirm.take().unwrap() {
-                Confirm::DownloadWithDelete => self.start_download(true),
-                Confirm::DeleteFromTelescope { folders, files } => {
-                    self.start_delete(folders, files)
-                }
-                Confirm::EjectTelescope { name, path } => self.start_eject(name, path),
-                Confirm::QuitDuringJob => {
-                    for job in &self.jobs {
-                        job.state.cancel.store(true, Ordering::SeqCst);
-                    }
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                }
-            },
-            Some(false) => self.confirm = None,
-            None => {}
+        let card = container(
+            column![
+                text("Please confirm").size(18),
+                text(msg),
+                row![
+                    button(text("Yes").color(RED_ORANGE))
+                        .style(button::secondary)
+                        .on_press(Message::Confirm(true)),
+                    button("Cancel")
+                        .style(button::secondary)
+                        .on_press(Message::Confirm(false)),
+                ]
+                .spacing(8),
+            ]
+            .spacing(12),
+        )
+        .padding(16)
+        .max_width(520)
+        .style(container::bordered_box);
+        opaque(center(card).style(|_| container::background(Color::from_rgba(0.0, 0.0, 0.0, 0.5))))
+    }
+
+    fn telescopes_tab(&self) -> Element<'_, Message> {
+        let scopes = telescope::all();
+        let mut page = column![
+            text("Download from a smart telescope").size(20),
+            text("FITS files and DWARF session info (shotsInfo.json) are transferred — the telescope's JPG/PNG previews and thumbnails are skipped. They are saved in the telescope's own folders."),
+        ]
+        .spacing(8);
+
+        let active_id = self.current_telescope().id();
+        let active_link = self.current_link();
+        let mut detected = row![text("Detected:")]
+            .spacing(6)
+            .align_y(Alignment::Center);
+        if self.scope.found.is_empty() {
+            detected = detected.push(weak("nothing yet"));
         }
+        for (i, f) in self.scope.found.iter().enumerate() {
+            let active = f.telescope.id() == active_id && f.link == active_link;
+            detected = detected.push(toggle(f.label.clone(), active, Message::PickFound(i)));
+        }
+        detected = detected
+            .push(
+                button("Detect USB")
+                    .style(button::secondary)
+                    .on_press(Message::DetectUsb),
+            )
+            .push(
+                button("Scan Wi-Fi")
+                    .style(button::secondary)
+                    .on_press(Message::ScanWifi),
+            );
+        page = page.push(detected.wrap()).push(rule::horizontal(1));
+
+        let mut kinds = row![].spacing(4);
+        for (i, t) in scopes.iter().enumerate() {
+            kinds = kinds.push(toggle(
+                t.name(),
+                self.scope.telescope == i,
+                Message::SelectTelescope(i),
+            ));
+        }
+        let mut form = column![
+            form_row("Telescope", kinds),
+            form_row(
+                "Connection",
+                row![
+                    toggle("Wi-Fi", !self.scope.usb, Message::SetUsb(false)),
+                    toggle("USB-C", self.scope.usb, Message::SetUsb(true)),
+                ]
+                .spacing(4),
+            ),
+        ]
+        .spacing(8);
+        form = if self.scope.usb {
+            form.push(form_row(
+                "Telescope drive",
+                row![
+                    text_input("", &self.scope.usb_path)
+                        .on_input(Message::UsbPath)
+                        .width(360),
+                    self.browse_button(PathField::Usb),
+                ]
+                .spacing(6),
+            ))
+        } else {
+            form.push(form_row(
+                "Host / IP",
+                text_input("", &self.scope.host)
+                    .on_input(Message::Host)
+                    .width(220),
+            ))
+        };
+        form = form
+            .push(form_row(
+                "Download to",
+                row![
+                    text_input("", &self.scope.dest)
+                        .on_input(Message::Dest)
+                        .width(360),
+                    self.browse_button(PathField::Dest),
+                ]
+                .spacing(6),
+            ))
+            .push(form_row(
+                "Options",
+                column![
+                    checkbox(self.scope.include_stacked)
+                        .label("Include the telescope's own stacked results")
+                        .on_toggle(Message::IncludeStacked),
+                    checkbox(self.scope.delete_after)
+                        .label("Delete from telescope after download")
+                        .on_toggle(Message::DeleteAfter)
+                        .style(|theme, status| checkbox::Style {
+                            text_color: Some(ORANGE),
+                            ..checkbox::primary(theme, status)
+                        }),
+                ]
+                .spacing(6),
+            ));
+        page = page.push(form);
+
+        let mut actions = row![button("Connect & list files").on_press(Message::Scan)].spacing(8);
+        if self.scope.usb {
+            let busy = self.scope_busy();
+            let can_eject = !busy && !self.scope.usb_path.trim().is_empty();
+            let hint = if busy {
+                "Wait for the running telescope task to finish first"
+            } else if can_eject {
+                "Safely unmount and eject the USB telescope drive"
+            } else {
+                "Select or detect a USB telescope drive first"
+            };
+            actions = actions.push(tip(
+                button("Eject telescope")
+                    .style(button::secondary)
+                    .on_press_maybe(can_eject.then_some(Message::Eject)),
+                hint,
+            ));
+        }
+        page = page.push(actions);
+
+        let files = &self.scope.files;
+        if files.is_empty() || self.scope.selected.len() != files.len() {
+            return page.into();
+        }
+        page = page.push(rule::horizontal(1));
+
+        // One row per folder, as laid out on the telescope; its files are
+        // listed underneath when expanded.
+        let groups = group_files(files);
+        let selected = &self.scope.selected;
+        let sel_n = selected.iter().filter(|s| **s).count();
+        let sel_folders = groups
+            .iter()
+            .filter(|(_, idx)| idx.iter().any(|&i| selected[i]))
+            .count();
+        let sel_size: u64 = files
+            .iter()
+            .zip(selected)
+            .filter(|(_, s)| **s)
+            .map(|(f, _)| f.size)
+            .sum();
+        let any = sel_n > 0;
+        page = page.push(
+            row![
+                text(format!(
+                    "{sel_folders} of {} folders, {sel_n} of {} files selected ({})",
+                    groups.len(),
+                    files.len(),
+                    util::human_size(sel_size)
+                )),
+                button("All")
+                    .style(button::secondary)
+                    .on_press(Message::SelectAll),
+                button("None")
+                    .style(button::secondary)
+                    .on_press(Message::SelectNone),
+                button("Expand all")
+                    .style(button::secondary)
+                    .on_press(Message::ExpandAll),
+                button("Collapse all")
+                    .style(button::secondary)
+                    .on_press(Message::CollapseAll),
+                button("Download selected")
+                    .on_press_maybe(any.then_some(Message::DownloadSelected)),
+                tip(
+                    button(text("Delete selected").color(RED_ORANGE))
+                        .style(button::secondary)
+                        .on_press_maybe(any.then_some(Message::DeleteSelected)),
+                    "Delete from the telescope without downloading",
+                ),
+                weak("Shift-click a folder's checkbox to tick a range."),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
+        );
+
+        let mut rows: Vec<ScopeRow> = Vec::new();
+        for (g, (dir, idx)) in groups.iter().enumerate() {
+            let n_sel = idx.iter().filter(|&&i| selected[i]).count();
+            let mut dates: Vec<_> = idx.iter().filter_map(|&i| files[i].mtime).collect();
+            dates.sort();
+            let date = match (dates.first(), dates.last()) {
+                (Some(&first), Some(&last)) if first != last => format!(
+                    "{} – {}",
+                    telescope::format_mtime(first),
+                    telescope::format_mtime(last)
+                ),
+                (Some(&only), _) => telescope::format_mtime(only),
+                _ => "—".into(),
+            };
+            let mut kinds: Vec<&str> = Vec::new();
+            for &i in idx {
+                if !kinds.contains(&files[i].kind) {
+                    kinds.push(files[i].kind);
+                }
+            }
+            let open = self.scope.expanded.contains(dir);
+            rows.push(ScopeRow {
+                kind: RowKind::Folder {
+                    group: g,
+                    dir: dir.clone(),
+                    open,
+                    partly: n_sel > 0 && n_sel < idx.len(),
+                },
+                on: n_sel == idx.len(),
+                files: if n_sel == idx.len() {
+                    idx.len().to_string()
+                } else {
+                    format!("{n_sel} / {}", idx.len())
+                },
+                size: util::human_size(idx.iter().map(|&i| files[i].size).sum()),
+                date,
+                kind_label: kinds.join(", "),
+            });
+            if open {
+                rows.extend(idx.iter().map(|&i| {
+                    let f = &files[i];
+                    ScopeRow {
+                        kind: RowKind::File {
+                            index: i,
+                            name: f.name.clone(),
+                        },
+                        on: selected[i],
+                        files: String::new(),
+                        size: util::human_size(f.size),
+                        date: f.date().unwrap_or_else(|| "—".into()),
+                        kind_label: f.kind.to_string(),
+                    }
+                }));
+            }
+        }
+
+        let columns = [
+            table::column(text(""), |r: ScopeRow| -> Element<'_, Message> {
+                match r.kind {
+                    RowKind::Folder { group, partly, .. } => {
+                        let mut c =
+                            checkbox(r.on).on_toggle(move |on| Message::ToggleFolder(group, on));
+                        if partly {
+                            // Some of the folder's files are ticked.
+                            c = checkbox(true)
+                                .on_toggle(move |_| Message::ToggleFolder(group, true))
+                                .icon(checkbox::Icon {
+                                    font: Font::DEFAULT,
+                                    code_point: '−',
+                                    size: None,
+                                    line_height: text::LineHeight::default(),
+                                    shaping: text::Shaping::Basic,
+                                });
+                        }
+                        c.into()
+                    }
+                    RowKind::File { index, .. } => checkbox(r.on)
+                        .on_toggle(move |on| Message::ToggleFile(index, on))
+                        .into(),
+                }
+            })
+            .width(28),
+            table::column(
+                bold("Folder / file"),
+                |r: ScopeRow| -> Element<'_, Message> {
+                    match r.kind {
+                        RowKind::Folder { dir, open, .. } => {
+                            let arrow = if open { "▾" } else { "▸" };
+                            button(bold(format!("{arrow} {dir}")))
+                                .style(button::text)
+                                .padding(0)
+                                .on_press(Message::ExpandFolder(dir))
+                                .into()
+                        }
+                        RowKind::File { name, .. } => row![space().width(24), text(name)].into(),
+                    }
+                },
+            )
+            .width(Length::FillPortion(5)),
+            table::column(bold("Files"), |r: ScopeRow| text(r.files)).width(80),
+            table::column(bold("Size"), |r: ScopeRow| text(r.size)).width(90),
+            table::column(bold("Date"), |r: ScopeRow| text(r.date)).width(Length::FillPortion(2)),
+            table::column(bold("Kind"), |r: ScopeRow| text(r.kind_label))
+                .width(Length::FillPortion(1)),
+        ];
+        page = page.push(
+            scrollable(table(columns, rows).width(Length::Fill).padding_y(3)).height(Length::Fill),
+        );
+        page.into()
+    }
+
+    fn browse_button(&self, field: PathField) -> Element<'_, Message> {
+        button("Browse…")
+            .style(button::secondary)
+            .on_press_maybe((!self.picking).then_some(Message::Browse(field)))
+            .into()
+    }
+
+    fn inbox_tab(&self) -> Element<'_, Message> {
+        let entries = &self.local;
+        let inbox = &self.cfg.inbox;
+        let inbox_set = !inbox.as_os_str().is_empty();
+
+        let mut page = column![
+            text("Send to the web version").size(20),
+            text(format!(
+                "What is in the download folder {}. Move the folders you are done with to the inbox, \
+                 where the web version files them into the repository.",
+                self.scope.dest
+            )),
+        ]
+        .spacing(8);
+        page = page.push(if inbox_set {
+            text(format!("Inbox: {}", inbox.display()))
+        } else {
+            text("Set the inbox folder in Settings first.").color(ORANGE)
+        });
+        if !self.cfg.inbox_exclude.is_empty() {
+            page = page.push(weak(format!(
+                "Kept in the download folder: anything named {} (change in Settings).",
+                self.cfg.inbox_exclude.join(", ")
+            )));
+        }
+
+        let bytes: u64 = entries
+            .iter()
+            .filter(|e| self.local_sel.contains(&e.path))
+            .map(|e| e.bytes)
+            .sum();
+        let can_move = inbox_set && !self.local_sel.is_empty();
+        page = page.push(
+            row![
+                text(format!(
+                    "{} of {} selected ({})",
+                    self.local_sel.len(),
+                    entries.len(),
+                    util::human_size(bytes)
+                )),
+                button("All")
+                    .style(button::secondary)
+                    .on_press(Message::LocalAll),
+                button("None")
+                    .style(button::secondary)
+                    .on_press(Message::LocalNone),
+                button("Refresh")
+                    .style(button::secondary)
+                    .on_press(Message::LocalRefresh),
+                tip(
+                    button("Move selected to inbox")
+                        .on_press_maybe(can_move.then_some(Message::MoveToInbox)),
+                    "Then opens the web version's Load page",
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
+        );
+        page = page.push(rule::horizontal(1));
+
+        let rows: Vec<(LocalEntry, bool)> = entries
+            .iter()
+            .map(|e| (e.clone(), self.local_sel.contains(&e.path)))
+            .collect();
+        let columns = [
+            table::column(
+                text(""),
+                |(e, on): (LocalEntry, bool)| -> Element<'_, Message> {
+                    if e.excluded {
+                        weak("excluded").into()
+                    } else {
+                        let p = e.path.clone();
+                        checkbox(on)
+                            .on_toggle(move |on| Message::LocalToggle(p.clone(), on))
+                            .into()
+                    }
+                },
+            )
+            .width(70),
+            table::column(
+                bold("Folder"),
+                |(e, _): (LocalEntry, bool)| -> Element<'_, Message> {
+                    if e.excluded {
+                        weak(e.name).into()
+                    } else {
+                        text(e.name).into()
+                    }
+                },
+            )
+            .width(Length::FillPortion(5)),
+            table::column(bold("Files"), |(e, _): (LocalEntry, bool)| {
+                text(e.files.to_string())
+            })
+            .width(80),
+            table::column(bold("Size"), |(e, _): (LocalEntry, bool)| {
+                text(util::human_size(e.bytes))
+            })
+            .width(Length::FillPortion(1)),
+        ];
+        page = page.push(
+            scrollable(table(columns, rows).width(Length::Fill).padding_y(3)).height(Length::Fill),
+        );
+        page.into()
+    }
+
+    // ------------------------------------------------------------ Settings
+
+    fn config_tab(&self) -> Element<'_, Message> {
+        let c = &self.cfg_edit;
+        let auto = self.auto_zoom;
+        let label = |v: &str| match v.parse::<f32>() {
+            Ok(z) => format!("{:.0}%", z * 100.0),
+            Err(_) => format!("Auto ({:.0}%)", auto * 100.0),
+        };
+        let choices: Vec<ScaleChoice> = SCALES
+            .iter()
+            .map(|v| ScaleChoice {
+                value: v,
+                label: label(v),
+            })
+            .collect();
+        let current = choices
+            .iter()
+            .find(|s| s.value == c.ui_scale)
+            .cloned()
+            .unwrap_or_else(|| ScaleChoice {
+                value: "auto",
+                label: label(&c.ui_scale),
+            });
+
+        let path_row = |field: PathField, name: &'static str, hint: &'static str, p: &PathBuf| {
+            let on_input = move |s: String| Message::CfgPath(field, s);
+            form_row_tip(
+                name,
+                hint,
+                row![
+                    text_input("", &p.to_string_lossy())
+                        .on_input(on_input)
+                        .width(420),
+                    self.browse_button(field),
+                ]
+                .spacing(6),
+            )
+        };
+
+        column![
+            path_row(
+                PathField::CfgSource,
+                "Download folder",
+                "Where telescope downloads are saved on this computer",
+                &c.source,
+            ),
+            path_row(
+                PathField::CfgInbox,
+                "Inbox folder",
+                "The web version's incoming folder as this computer sees it, e.g. on the mounted NAS share",
+                &c.inbox,
+            ),
+            form_row_tip(
+                "Inbox excludes",
+                "Folders with these names stay in the download folder when you send to the inbox; comma-separated",
+                text_input("", &self.inbox_exclude_text)
+                    .on_input(Message::ExcludeText)
+                    .width(420),
+            ),
+            form_row_tip(
+                "Web version",
+                "Address of the web version that keeps the catalogue",
+                text_input("e.g. http://nas:8080", &c.web_url)
+                    .on_input(Message::WebUrl)
+                    .width(420),
+            ),
+            form_row(
+                "Interface size",
+                row![
+                    pick_list(choices, Some(current), Message::UiScale),
+                    weak("Auto follows your screen resolution and desktop scaling. Ctrl +/- zooms, Ctrl 0 resets."),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ),
+            form_row(
+                "Theme",
+                row![
+                    toggle("Dark", c.theme != "light", Message::SetTheme("dark")),
+                    toggle("Light", c.theme == "light", Message::SetTheme("light")),
+                ]
+                .spacing(4),
+            ),
+            form_row(
+                "Seestar Wi-Fi",
+                row![
+                    text_input("", &c.seestar_host).on_input(Message::SeestarHost).width(160),
+                    text("user"),
+                    text_input("", &c.seestar_username).on_input(Message::SeestarUser).width(90),
+                    text("password"),
+                    text_input("", &c.seestar_password)
+                        .on_input(Message::SeestarPass)
+                        .secure(true)
+                        .width(90),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            ),
+            form_row(
+                "DWARF Wi-Fi",
+                text_input("", &c.dwarf_host).on_input(Message::DwarfHost).width(160),
+            ),
+            form_row(
+                "Stacked results",
+                checkbox(c.include_stacked)
+                    .label("Download the telescopes' own stacked results by default")
+                    .on_toggle(Message::CfgIncludeStacked),
+            ),
+            space().height(8),
+            text(format!("Config file: {}", self.cfg.path.display())),
+            button("Save settings").on_press(Message::SaveSettings),
+        ]
+        .spacing(10)
+        .into()
     }
 }
 
-fn log_tab(ui: &mut egui::Ui) {
-    ui.horizontal(|ui| {
-        ui.label(format!("{} lines", logging::count()));
-        if ui.button("Clear").clicked() {
-            logging::clear();
-        }
-    });
-    ui.separator();
-    let lines = logging::recent();
-    egui::ScrollArea::vertical()
-        .stick_to_bottom(true)
-        .auto_shrink([false; 2])
-        .show_rows(ui, 16.0, lines.len(), |ui, range| {
-            for l in &lines[range] {
-                let color = if l.contains("ERROR") {
-                    Some(Color32::from_rgb(230, 90, 90))
-                } else if l.contains("WARN") {
-                    Some(Color32::from_rgb(230, 170, 60))
-                } else {
-                    None
-                };
-                let t = RichText::new(l).monospace();
-                ui.label(if let Some(c) = color { t.color(c) } else { t });
+/// A line of the telescope file list: a folder, or a file of an expanded folder.
+#[derive(Clone)]
+struct ScopeRow {
+    kind: RowKind,
+    on: bool,
+    files: String,
+    size: String,
+    date: String,
+    kind_label: String,
+}
+
+#[derive(Clone)]
+enum RowKind {
+    Folder {
+        group: usize,
+        dir: String,
+        open: bool,
+        partly: bool,
+    },
+    File {
+        index: usize,
+        name: String,
+    },
+}
+
+/// The entries of the download folder, with their file counts and sizes.
+fn list_folder(dir: &str, exclude: &[String]) -> Vec<LocalEntry> {
+    let mut entries: Vec<LocalEntry> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .filter(|p| {
+            !p.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+        })
+        .filter_map(|path| {
+            let (mut files, mut bytes) = (0, 0);
+            for f in walkdir::WalkDir::new(&path)
+                .into_iter()
+                .filter_map(|e| e.ok())
+                .filter(|e| e.file_type().is_file())
+            {
+                files += 1;
+                bytes += f.metadata().map(|m| m.len()).unwrap_or(0);
             }
-        });
+            let name = path.file_name()?.to_string_lossy().into_owned();
+            Some(LocalEntry {
+                excluded: exclude.iter().any(|x| x == &name),
+                name,
+                path,
+                files,
+                bytes,
+            })
+        })
+        .collect();
+    entries.sort_by_key(|e| e.name.to_lowercase());
+    entries
+}
+
+fn pick_detected_usb<'a>(
+    prev: &[Found],
+    current: &'a [Found],
+    current_usb_path: &str,
+) -> Option<&'a Found> {
+    let was_usb = |link: &Link| {
+        prev.iter()
+            .any(|p| matches!(&p.link, Link::Usb(_)) && &p.link == link)
+    };
+    if let Some(new_usb) = current
+        .iter()
+        .find(|f| matches!(&f.link, Link::Usb(_)) && !was_usb(&f.link))
+    {
+        return Some(new_usb);
+    }
+    if current.len() == 1 {
+        return Some(&current[0]);
+    }
+    let cur_trimmed = current_usb_path.trim();
+    if !cur_trimmed.is_empty() {
+        let cur_path = Path::new(cur_trimmed);
+        if let Some(existing) = current
+            .iter()
+            .find(|f| matches!(&f.link, Link::Usb(p) if p == cur_path))
+        {
+            return Some(existing);
+        }
+    }
+    current.first()
+}
+
+// ---------------------------------------------------------------- Widgets
+
+fn weak<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    text(s).style(|theme: &Theme| text::Style {
+        color: Some(
+            theme
+                .extended_palette()
+                .background
+                .strong
+                .text
+                .scale_alpha(0.6),
+        ),
+    })
+}
+
+fn bold<'a>(s: impl text::IntoFragment<'a>) -> iced::widget::Text<'a> {
+    text(s).font(Font {
+        weight: iced::font::Weight::Bold,
+        ..Font::DEFAULT
+    })
+}
+
+/// A button that shows whether its option is the chosen one.
+fn toggle<'a>(label: impl text::IntoFragment<'a>, on: bool, msg: Message) -> Element<'a, Message> {
+    button(text(label))
+        .style(if on {
+            button::primary
+        } else {
+            button::secondary
+        })
+        .on_press(msg)
+        .into()
+}
+
+fn tip<'a>(content: impl Into<Element<'a, Message>>, hint: &'a str) -> Element<'a, Message> {
+    tooltip(
+        content,
+        container(text(hint))
+            .padding(6)
+            .style(container::rounded_box),
+        tooltip::Position::Bottom,
+    )
+    .into()
+}
+
+fn form_row<'a>(label: &'a str, content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    row![text(label).width(140), content.into()]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn form_row_tip<'a>(
+    label: &'a str,
+    hint: &'a str,
+    content: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    row![tip(text(label).width(140), hint), content.into()]
+        .spacing(12)
+        .align_y(Alignment::Center)
+        .into()
+}
+
+fn job_status_row<'a>(name: &str, done: usize, total: usize, msg: String) -> Element<'a, Message> {
+    let frac = if total > 0 {
+        done as f32 / total as f32
+    } else {
+        0.0
+    };
+    let count = if total > 0 {
+        format!("{done}/{total}")
+    } else {
+        String::new()
+    };
+    row![
+        bold(name.to_string()),
+        container(stack![
+            progress_bar(0.0..=1.0, frac).length(260).girth(18),
+            center(text(count).size(12)).width(260).height(18),
+        ])
+        .width(260),
+        // The message is cut off rather than pushing Cancel off the right edge.
+        container(text(msg).wrapping(text::Wrapping::None))
+            .width(Length::Fill)
+            .clip(true),
+        button("Cancel")
+            .style(button::secondary)
+            .on_press(Message::CancelJob(name.to_string())),
+    ]
+    .spacing(10)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn log_tab<'a>() -> Element<'a, Message> {
+    let lines = logging::recent();
+    let mut list = Column::new();
+    for l in lines {
+        let color = if l.contains("ERROR") {
+            Some(LOG_RED)
+        } else if l.contains("WARN") {
+            Some(LOG_AMBER)
+        } else {
+            None
+        };
+        let mut t = text(l).font(Font::MONOSPACE).size(13);
+        if let Some(c) = color {
+            t = t.color(c);
+        }
+        list = list.push(t);
+    }
+    column![
+        row![
+            text(format!("{} lines", logging::count())),
+            button("Clear")
+                .style(button::secondary)
+                .on_press(Message::ClearLog),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+        rule::horizontal(1),
+        scrollable(list)
+            .anchor_bottom()
+            .width(Length::Fill)
+            .height(Length::Fill),
+    ]
+    .spacing(6)
+    .into()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn measure_status_row(name: &str, msg: &str) -> (egui::Rect, egui::Rect) {
-        let ctx = egui::Context::default();
-        let mut cancel_rect = egui::Rect::NOTHING;
-        let mut panel_rect = egui::Rect::NOTHING;
-        for _ in 0..2 {
-            let raw_input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(1000.0, 600.0),
-                )),
-                ..Default::default()
-            };
-            let mut out = ctx.run_ui(raw_input, |ui| {
-                let panel_resp = egui::Panel::bottom("status").show(ui, |ui| {
-                    let cancel = job_status_row(ui, name, 3, 10, msg);
-                    cancel_rect = cancel.rect;
-                });
-                panel_rect = panel_resp.response.rect;
-            });
-            out.textures_delta.clear();
-        }
-        (cancel_rect, panel_rect)
-    }
-
-    #[test]
-    fn cancel_button_pinned_right_across_filename_lengths() {
-        let long_msg = format!("{}.fits", "very_long_astro_filename_".repeat(12));
-        let (short_cancel, short_panel) = measure_status_row("Downloading", "a.fit");
-        let (long_cancel, long_panel) = measure_status_row("Downloading", &long_msg);
-        let (other_cancel, _) = measure_status_row("Deleting from telescope", "x.fit");
-
-        for (label, rect) in [
-            ("short", short_cancel),
-            ("long", long_cancel),
-            ("other", other_cancel),
-        ] {
-            assert!(
-                rect.max.x > 950.0 && rect.max.x <= 1000.0,
-                "{label} cancel rect max.x out of expected right-pinned range: {rect:?}"
-            );
-        }
-
-        assert!(
-            (short_cancel.min.x - long_cancel.min.x).abs() <= 0.5
-                && (short_cancel.max.x - long_cancel.max.x).abs() <= 0.5,
-            "cancel button shifted between short ({short_cancel:?}) and long ({long_cancel:?})"
-        );
-        assert!(
-            (short_cancel.min.x - other_cancel.min.x).abs() <= 0.5
-                && (short_cancel.max.x - other_cancel.max.x).abs() <= 0.5,
-            "cancel button shifted between job names ({short_cancel:?}) and ({other_cancel:?})"
-        );
-        assert!(
-            (short_panel.height() - long_panel.height()).abs() <= 0.5,
-            "status panel height changed between short ({short_panel:?}) and long ({long_panel:?})"
-        );
-    }
 
     #[test]
     fn pick_detected_usb_prefers_new_then_current_then_first() {
@@ -1547,5 +1925,23 @@ mod tests {
         assert_eq!(picked.telescope.id(), "seestar");
 
         assert!(pick_detected_usb(&[], &[], "").is_none());
+    }
+
+    #[test]
+    fn group_files_keeps_folder_order() {
+        let f = |dir: &str, name: &str| RemoteFile {
+            path: format!("{dir}/{name}"),
+            name: name.into(),
+            size: 1,
+            mtime: None,
+            kind: "light",
+            local_dir: dir.into(),
+            folder: dir.into(),
+        };
+        let files = vec![f("b", "1"), f("a", "2"), f("b", "3")];
+        let g = group_files(&files);
+        assert_eq!(g.len(), 2);
+        assert_eq!(g[0], ("b".to_string(), vec![0, 2]));
+        assert_eq!(g[1], ("a".to_string(), vec![1]));
     }
 }
