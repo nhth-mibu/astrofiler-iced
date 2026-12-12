@@ -11,13 +11,15 @@ use iced::widget::{button, container, text_input};
 use iced::{Background, Border, Color, Gradient, Radians, Shadow, Theme, Vector};
 
 /// One selectable theme.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Look {
     /// Saved in the config file.
-    pub id: &'static str,
+    pub id: String,
     /// Shown in settings.
-    pub label: &'static str,
+    pub label: String,
     pub dark: bool,
+    /// One of Iced's own themes, styled with the same buttons; `None` for ours.
+    builtin: Option<Theme>,
     background: Color,
     text: Color,
     /// Start and end of the accent gradient.
@@ -29,19 +31,13 @@ const fn hex(rgb: u32) -> Color {
     Color::from_rgb8((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8)
 }
 
-const fn look(
-    id: &'static str,
-    label: &'static str,
-    dark: bool,
-    bg: u32,
-    fg: u32,
-    a: u32,
-    b: u32,
-) -> Look {
+fn look(id: &str, label: &str, dark: bool, colours: [u32; 4]) -> Look {
+    let [bg, fg, a, b] = colours;
     Look {
-        id,
-        label,
+        id: id.into(),
+        label: label.into(),
         dark,
+        builtin: None,
         background: hex(bg),
         text: hex(fg),
         accent: hex(a),
@@ -49,47 +45,129 @@ const fn look(
     }
 }
 
-/// Every theme, in the order settings shows them. "dark" and "light" keep the
-/// ids older configs used.
-pub const LOOKS: &[Look] = &[
-    look(
-        "dark", "Midnight", true, 0x17161f, 0xecebf5, 0x7c5cff, 0x4f8bff,
-    ),
-    look(
-        "nebula", "Nebula", true, 0x1a1024, 0xf3e9fb, 0xd946ef, 0x8b5cf6,
-    ),
-    look(
-        "aurora", "Aurora", true, 0x0e1b1d, 0xe4f5f2, 0x14b8a6, 0x22c55e,
-    ),
-    look(
-        "sunset", "Sunset", true, 0x1f1514, 0xfbece6, 0xff7a45, 0xf43f5e,
-    ),
-    look(
-        "light", "Daylight", false, 0xf6f6fb, 0x1d1b26, 0x4f6bff, 0x8b5cf6,
-    ),
-    look(
-        "ocean", "Ocean", false, 0xeef6fb, 0x0f2433, 0x0284c7, 0x06b6d4,
-    ),
-    look(
-        "blossom", "Blossom", false, 0xfdf2f8, 0x2a1324, 0xdb2777, 0xf97316,
-    ),
-];
+/// One of Iced's own themes. Its second accent colour is its primary turned
+/// round the colour wheel, so its buttons get a gradient like ours.
+fn builtin(theme: &Theme) -> Look {
+    let p = theme.palette();
+    let label = theme.to_string();
+    Look {
+        id: format!("iced-{}", label.to_ascii_lowercase().replace(' ', "-")),
+        label,
+        dark: theme.extended_palette().is_dark,
+        builtin: Some(theme.clone()),
+        background: p.background,
+        text: p.text,
+        accent: p.primary,
+        accent2: rotate_hue(p.primary, 40.0),
+    }
+}
+
+/// Every theme, in the order settings shows them: ours first, then Iced's.
+/// "dark" and "light" keep the ids older configs used.
+pub fn looks() -> &'static [Look] {
+    static LOOKS: std::sync::OnceLock<Vec<Look>> = std::sync::OnceLock::new();
+    LOOKS.get_or_init(|| {
+        let mut v = vec![
+            look(
+                "dark",
+                "Midnight",
+                true,
+                [0x17161f, 0xecebf5, 0x7c5cff, 0x4f8bff],
+            ),
+            look(
+                "nebula",
+                "Nebula",
+                true,
+                [0x1a1024, 0xf3e9fb, 0xd946ef, 0x8b5cf6],
+            ),
+            look(
+                "aurora",
+                "Aurora",
+                true,
+                [0x0e1b1d, 0xe4f5f2, 0x14b8a6, 0x22c55e],
+            ),
+            look(
+                "sunset",
+                "Sunset",
+                true,
+                [0x1f1514, 0xfbece6, 0xff7a45, 0xf43f5e],
+            ),
+            look(
+                "light",
+                "Daylight",
+                false,
+                [0xf6f6fb, 0x1d1b26, 0x4f6bff, 0x8b5cf6],
+            ),
+            look(
+                "ocean",
+                "Ocean",
+                false,
+                [0xeef6fb, 0x0f2433, 0x0284c7, 0x06b6d4],
+            ),
+            look(
+                "blossom",
+                "Blossom",
+                false,
+                [0xfdf2f8, 0x2a1324, 0xdb2777, 0xf97316],
+            ),
+        ];
+        v.extend(Theme::ALL.iter().map(builtin));
+        v
+    })
+}
+
+/// Turn a colour `degrees` round the hue wheel, keeping lightness and saturation.
+fn rotate_hue(c: Color, degrees: f32) -> Color {
+    let max = c.r.max(c.g).max(c.b);
+    let min = c.r.min(c.g).min(c.b);
+    let d = max - min;
+    if d == 0.0 {
+        return c;
+    }
+    let h = if max == c.r {
+        60.0 * ((c.g - c.b) / d).rem_euclid(6.0)
+    } else if max == c.g {
+        60.0 * ((c.b - c.r) / d + 2.0)
+    } else {
+        60.0 * ((c.r - c.g) / d + 4.0)
+    };
+    let h = (h + degrees).rem_euclid(360.0);
+    // Same chroma (d) and lightness: rebuild from hue.
+    let x = d * (1.0 - ((h / 60.0).rem_euclid(2.0) - 1.0).abs());
+    let (r, g, b) = match (h / 60.0) as u32 {
+        0 => (d, x, 0.0),
+        1 => (x, d, 0.0),
+        2 => (0.0, d, x),
+        3 => (0.0, x, d),
+        4 => (x, 0.0, d),
+        _ => (d, 0.0, x),
+    };
+    let m = (max + min) / 2.0 - d / 2.0;
+    Color {
+        r: r + m,
+        g: g + m,
+        b: b + m,
+        a: c.a,
+    }
+}
 
 impl Look {
     /// The theme saved under `id`; unknown ids get the first one.
-    pub fn find(id: &str) -> Look {
-        LOOKS
-            .iter()
-            .copied()
+    pub fn find(id: &str) -> &'static Look {
+        let all = looks();
+        all.iter()
             .find(|l| l.id.eq_ignore_ascii_case(id))
-            .unwrap_or(LOOKS[0])
+            .unwrap_or(&all[0])
     }
 
-    /// The Iced theme for this look. The accent pair is recovered from the
-    /// palette by the style functions, via [`accents`].
-    pub fn theme(self) -> Theme {
+    /// The Iced theme for this look. The style functions find the accent
+    /// pair again from the theme's name, via [`accents`].
+    pub fn theme(&self) -> Theme {
+        if let Some(t) = &self.builtin {
+            return t.clone();
+        }
         Theme::custom(
-            self.label,
+            self.label.clone(),
             iced::theme::Palette {
                 background: self.background,
                 text: self.text,
@@ -101,26 +179,22 @@ impl Look {
         )
     }
 
-    /// The accent colour, for a swatch.
-    pub fn swatch(self) -> (Color, Color) {
+    /// The accent colours, for a swatch.
+    pub fn swatch(&self) -> (Color, Color) {
         (self.accent, self.accent2)
     }
 }
 
 /// The look a theme was made from, matched by name.
-fn look_of(theme: &Theme) -> Look {
+fn look_of(theme: &Theme) -> &'static Look {
     let name = theme.to_string();
-    LOOKS
-        .iter()
-        .copied()
-        .find(|l| l.label == name)
-        .unwrap_or_else(|| {
-            Look::find(if theme.extended_palette().is_dark {
-                "dark"
-            } else {
-                "light"
-            })
+    looks().iter().find(|l| l.label == name).unwrap_or_else(|| {
+        Look::find(if theme.extended_palette().is_dark {
+            "dark"
+        } else {
+            "light"
         })
+    })
 }
 
 fn accents(theme: &Theme) -> (Color, Color) {
@@ -277,7 +351,7 @@ pub fn tab(on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
 }
 
 /// A round colour swatch that picks a theme; ringed when chosen.
-pub fn swatch(look: Look, on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+pub fn swatch(look: &'static Look, on: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |theme, status| {
         let (a, b) = look.swatch();
         let ring = if on {
@@ -354,19 +428,28 @@ mod tests {
 
     #[test]
     fn ids_are_unique_and_old_ids_still_work() {
-        let mut ids: Vec<_> = LOOKS.iter().map(|l| l.id).collect();
+        let mut ids: Vec<_> = looks().iter().map(|l| l.id.as_str()).collect();
         ids.sort();
         ids.dedup();
-        assert_eq!(ids.len(), LOOKS.len());
+        assert_eq!(ids.len(), looks().len());
+        assert_eq!(looks().len(), 7 + Theme::ALL.len());
         assert_eq!(Look::find("light").label, "Daylight");
         assert_eq!(Look::find("DARK").label, "Midnight");
         assert_eq!(Look::find("nonsense").id, "dark");
+        assert_eq!(Look::find("iced-tokyo-night").label, "Tokyo Night");
+    }
+
+    #[test]
+    fn hue_turns_round() {
+        let red = Color::from_rgb(1.0, 0.0, 0.0);
+        let green = rotate_hue(red, 120.0);
+        assert!(green.g > 0.99 && green.r < 0.01 && green.b < 0.01);
     }
 
     #[test]
     fn theme_maps_back_to_its_look() {
-        for l in LOOKS {
-            assert_eq!(look_of(&l.theme()), *l);
+        for l in looks() {
+            assert_eq!(look_of(&l.theme()), l);
             assert_eq!(l.theme().extended_palette().is_dark, l.dark, "{}", l.id);
         }
     }

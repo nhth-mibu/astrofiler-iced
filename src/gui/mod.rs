@@ -1793,35 +1793,52 @@ fn input_field<'a>(placeholder: &str, value: &str) -> iced::widget::TextInput<'a
     text_input(placeholder, value).style(style::input)
 }
 
-/// A gradient swatch per theme, with its name under it.
+/// A gradient swatch per theme, with its name under it: our colourful
+/// themes first, then Iced's own, each group wrapping onto more lines.
 fn theme_picker<'a>(current: &str) -> Element<'a, Message> {
     let chosen = Look::find(current);
-    let mut r = row![].spacing(14);
-    for look in style::LOOKS {
-        r = r.push(
-            column![
-                tip(
-                    button(space().width(28).height(28))
-                        .padding(0)
-                        .style(style::swatch(*look, *look == chosen))
-                        .on_press(Message::SetTheme(look.id)),
-                    if look.dark {
-                        "Dark theme"
-                    } else {
-                        "Light theme"
-                    },
-                ),
-                if *look == chosen {
-                    bold(look.label).size(12)
+    let swatch = |look: &'static Look| -> Element<'a, Message> {
+        let on = look == chosen;
+        column![
+            tip(
+                button(space().width(28).height(28))
+                    .padding(0)
+                    .style(style::swatch(look, on))
+                    .on_press(Message::SetTheme(look.id.as_str())),
+                if look.dark {
+                    "Dark theme"
                 } else {
-                    weak(look.label).size(12)
+                    "Light theme"
                 },
-            ]
-            .spacing(4)
-            .align_x(Alignment::Center),
-        );
-    }
-    r.into()
+            ),
+            if on {
+                bold(look.label.as_str()).size(12)
+            } else {
+                weak(look.label.as_str()).size(12)
+            },
+        ]
+        .spacing(4)
+        .width(96)
+        .align_x(Alignment::Center)
+        .into()
+    };
+    let (ours, iced_own): (Vec<_>, Vec<_>) = style::looks()
+        .iter()
+        .partition(|l| !l.id.starts_with("iced-"));
+    let group = |title: &'a str, looks: Vec<&'static Look>| {
+        column![
+            weak(title).size(12),
+            iced::widget::Row::with_children(looks.into_iter().map(swatch))
+                .spacing(4)
+                .wrap()
+                .vertical_spacing(10),
+        ]
+        .spacing(6)
+    };
+    column![group("Colourful", ours), group("Iced", iced_own)]
+        .spacing(12)
+        .max_width(900)
+        .into()
 }
 
 fn tip<'a>(content: impl Into<Element<'a, Message>>, hint: &'a str) -> Element<'a, Message> {
