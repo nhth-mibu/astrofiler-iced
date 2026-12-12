@@ -500,31 +500,31 @@ pub fn find_usb() -> Vec<Found> {
 }
 
 fn is_mount_parent(path: &Path) -> bool {
-    if path.as_os_str().is_empty() || path == Path::new("/") {
-        return true;
-    }
+    let base = path.as_os_str().is_empty() || path == Path::new("/");
     #[cfg(target_os = "macos")]
-    if path == Path::new("/Volumes") {
-        return true;
+    {
+        base || path == Path::new("/Volumes")
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if matches!(
-            path.to_str(),
-            Some("/media" | "/mnt" | "/run" | "/run/media")
-        ) {
+        if base
+            || matches!(
+                path.to_str(),
+                Some("/media" | "/mnt" | "/run" | "/run/media")
+            )
+        {
             return true;
         }
-        if let Ok(user) = std::env::var("USER") {
-            if !user.is_empty()
+        std::env::var("USER").ok().is_some_and(|user| {
+            !user.is_empty()
                 && (path == Path::new(&format!("/media/{user}"))
                     || path == Path::new(&format!("/run/media/{user}")))
-            {
-                return true;
-            }
-        }
+        })
     }
-    false
+    #[cfg(not(unix))]
+    {
+        base
+    }
 }
 
 /// Identify which telescope owns `path` (or up to 2 ancestor directories,
