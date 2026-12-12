@@ -117,7 +117,7 @@ impl std::fmt::Display for ScaleChoice {
     }
 }
 
-const SCALES: &[&str] = &["auto", "1", "1.25", "1.5", "1.75", "2", "2.5"];
+const SCALES: &[&str] = &["auto", "1", "1.1", "1.25", "1.5", "1.75", "2", "2.5"];
 
 #[derive(Debug, Clone, Copy)]
 enum ZoomKey {

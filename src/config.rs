@@ -60,7 +60,7 @@ impl Default for Config {
             seestar_password: "guest".into(),
             dwarf_host: "192.168.88.1".into(),
             include_stacked: true,
-            ui_scale: "auto".into(),
+            ui_scale: "1.1".into(),
             on_conflict: Default::default(),
             object_names: Default::default(),
             web_url: String::new(),
