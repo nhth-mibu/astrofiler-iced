@@ -17,12 +17,13 @@ use iced::widget::{
 use iced::{
     event, window, Alignment, Color, Element, Event, Font, Length, Subscription, Task, Theme,
 };
+use std::cmp::Ordering as CmpOrdering;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use style::Look;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -162,6 +163,7 @@ enum Message {
     ToggleFolder(usize, bool),
     ToggleFile(usize, bool),
     ExpandFolder(String),
+    SortFiles(SortBy),
     // Inbox
     LocalListed(u64, Vec<LocalEntry>),
     LocalAll,
@@ -223,6 +225,8 @@ struct ScopeUi {
     include_stacked: bool,
     delete_after: bool,
     dest: String,
+    /// How the file list is ordered.
+    sort: FileSort,
 }
 
 /// A folder (or loose file) in the download folder.
@@ -262,7 +266,49 @@ pub struct App {
 }
 
 /// The folders of the scanned files, in order, with the indices of their files.
-fn group_files(files: &[RemoteFile]) -> Vec<(String, Vec<usize>)> {
+/// What the telescope file list is sorted on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SortBy {
+    Name,
+    Date,
+}
+
+/// The file list's order: `None` keeps the telescope's own order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct FileSort {
+    by: Option<SortBy>,
+    desc: bool,
+}
+
+impl FileSort {
+    /// Clicking a column sorts on it; clicking it again flips the direction.
+    fn click(self, by: SortBy) -> Self {
+        if self.by == Some(by) {
+            FileSort {
+                by: Some(by),
+                desc: !self.desc,
+            }
+        } else {
+            FileSort {
+                by: Some(by),
+                // Newest first is the useful start for dates.
+                desc: by == SortBy::Date,
+            }
+        }
+    }
+
+    /// The arrow shown next to a column's title.
+    fn arrow(self, by: SortBy) -> &'static str {
+        match (self.by == Some(by), self.desc) {
+            (false, _) => " ↕",
+            (true, false) => " ▲",
+            (true, true) => " ▼",
+        }
+    }
+}
+
+/// The files grouped by folder, in the order the list shows them.
+fn group_files(files: &[RemoteFile], sort: FileSort) -> Vec<(String, Vec<usize>)> {
     let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
     let mut by_dir: HashMap<&str, usize> = HashMap::new();
     for (i, f) in files.iter().enumerate() {
@@ -272,6 +318,46 @@ fn group_files(files: &[RemoteFile]) -> Vec<(String, Vec<usize>)> {
             groups.len() - 1
         });
         groups[g].1.push(i);
+    }
+    let Some(by) = sort.by else {
+        return groups;
+    };
+    let name_key = |s: &str| s.to_lowercase();
+    // Files without a date go last whichever way the list is sorted.
+    let date_cmp = |a: Option<SystemTime>, b: Option<SystemTime>| match (a, b) {
+        (Some(a), Some(b)) => {
+            if sort.desc {
+                b.cmp(&a)
+            } else {
+                a.cmp(&b)
+            }
+        }
+        (Some(_), None) => CmpOrdering::Less,
+        (None, Some(_)) => CmpOrdering::Greater,
+        (None, None) => CmpOrdering::Equal,
+    };
+    let dir_order = |o: CmpOrdering| if sort.desc { o.reverse() } else { o };
+    for (_, idx) in &mut groups {
+        match by {
+            SortBy::Name => idx.sort_by(|&a, &b| {
+                dir_order(name_key(&files[a].name).cmp(&name_key(&files[b].name)))
+            }),
+            SortBy::Date => idx.sort_by(|&a, &b| {
+                date_cmp(files[a].mtime, files[b].mtime)
+                    .then_with(|| name_key(&files[a].name).cmp(&name_key(&files[b].name)))
+            }),
+        }
+    }
+    match by {
+        SortBy::Name => groups.sort_by(|a, b| dir_order(name_key(&a.0).cmp(&name_key(&b.0)))),
+        SortBy::Date => {
+            // A folder's date is its newest file's.
+            let newest = |idx: &[usize]| idx.iter().filter_map(|&i| files[i].mtime).max();
+            groups.sort_by(|a, b| {
+                date_cmp(newest(&a.1), newest(&b.1))
+                    .then_with(|| name_key(&a.0).cmp(&name_key(&b.0)))
+            })
+        }
     }
     groups
 }
@@ -300,6 +386,7 @@ impl App {
                 selected: vec![],
                 expanded: HashSet::new(),
                 anchor: None,
+                sort: FileSort::default(),
                 include_stacked: cfg.include_stacked,
                 delete_after: false,
                 dest: cfg.source.to_string_lossy().into(),
@@ -713,7 +800,7 @@ impl App {
             Message::SelectAll => self.scope.selected.iter_mut().for_each(|s| *s = true),
             Message::SelectNone => self.scope.selected.iter_mut().for_each(|s| *s = false),
             Message::ExpandAll => {
-                self.scope.expanded = group_files(&self.scope.files)
+                self.scope.expanded = group_files(&self.scope.files, self.scope.sort)
                     .into_iter()
                     .map(|(d, _)| d)
                     .collect();
@@ -735,7 +822,7 @@ impl App {
                 let files = &self.scope.files;
                 let mut folders = Vec::new();
                 let mut single = Vec::new();
-                for (_, idx) in group_files(files) {
+                for (_, idx) in group_files(files, self.scope.sort) {
                     let picked: Vec<usize> = idx
                         .iter()
                         .copied()
@@ -757,7 +844,7 @@ impl App {
                 }
             }
             Message::ToggleFolder(g, on) => {
-                let groups = group_files(&self.scope.files);
+                let groups = group_files(&self.scope.files, self.scope.sort);
                 if g < groups.len() {
                     let range = match self.scope.anchor {
                         Some(a) if self.modifiers.shift() => {
@@ -778,6 +865,11 @@ impl App {
                 if let Some(s) = self.scope.selected.get_mut(i) {
                     *s = on;
                 }
+            }
+            Message::SortFiles(by) => {
+                self.scope.sort = self.scope.sort.click(by);
+                // Folder positions change, so a shift-click range would be wrong.
+                self.scope.anchor = None;
             }
             Message::ExpandFolder(dir) => {
                 if !self.scope.expanded.remove(&dir) {
@@ -1276,7 +1368,7 @@ impl App {
 
         // One row per folder, as laid out on the telescope; its files are
         // listed underneath when expanded.
-        let groups = group_files(files);
+        let groups = group_files(files, self.scope.sort);
         let selected = &self.scope.selected;
         let sel_n = selected.iter().filter(|s| **s).count();
         let sel_folders = groups
@@ -1319,7 +1411,7 @@ impl App {
                         .on_press_maybe(any.then_some(Message::DeleteSelected)),
                     "Delete from the telescope without downloading",
                 ),
-                weak("Shift-click a folder's checkbox to tick a range."),
+                weak("Shift-click a folder's checkbox to tick a range. Click Folder / file or Date to sort."),
             ]
             .spacing(8)
             .align_y(Alignment::Center)
@@ -1382,6 +1474,7 @@ impl App {
             }
         }
 
+        let sort = self.scope.sort;
         let columns = [
             table::column(text(""), |r: ScopeRow| -> Element<'_, Message> {
                 match r.kind {
@@ -1409,7 +1502,7 @@ impl App {
             })
             .width(28),
             table::column(
-                bold("Folder / file"),
+                sort_header("Folder / file", SortBy::Name, sort),
                 |r: ScopeRow| -> Element<'_, Message> {
                     match r.kind {
                         RowKind::Folder { dir, open, .. } => {
@@ -1427,7 +1520,10 @@ impl App {
             .width(Length::FillPortion(5)),
             table::column(bold("Files"), |r: ScopeRow| text(r.files)).width(80),
             table::column(bold("Size"), |r: ScopeRow| text(r.size)).width(90),
-            table::column(bold("Date"), |r: ScopeRow| text(r.date)).width(Length::FillPortion(2)),
+            table::column(sort_header("Date", SortBy::Date, sort), |r: ScopeRow| {
+                text(r.date)
+            })
+            .width(Length::FillPortion(2)),
             table::column(bold("Kind"), |r: ScopeRow| text(r.kind_label))
                 .width(Length::FillPortion(1)),
         ];
@@ -1584,10 +1680,11 @@ impl App {
                 row![
                     input_field("", &p.to_string_lossy())
                         .on_input(on_input)
-                        .width(420),
+                        .width(Length::Fill),
                     self.browse_button(field),
                 ]
-                .spacing(6),
+                .spacing(6)
+                .width(Length::Fill),
             )
         };
 
@@ -1609,14 +1706,14 @@ impl App {
                 "Folders with these names stay in the download folder when you send to the inbox; comma-separated",
                 input_field("", &self.inbox_exclude_text)
                     .on_input(Message::ExcludeText)
-                    .width(420),
+                    .width(Length::Fill),
             ),
             form_row_tip(
                 "Web version",
                 "Address of the web version that keeps the catalogue",
                 input_field("e.g. http://nas:8080", &c.web_url)
                     .on_input(Message::WebUrl)
-                    .width(420),
+                    .width(Length::Fill),
             ),
             form_row(
                 "Interface size",
@@ -1634,21 +1731,27 @@ impl App {
             form_row(
                 "Seestar Wi-Fi",
                 row![
-                    input_field("", &c.seestar_host).on_input(Message::SeestarHost).width(160),
+                    input_field("", &c.seestar_host)
+                        .on_input(Message::SeestarHost)
+                        .width(Length::FillPortion(2)),
                     text("user"),
-                    input_field("", &c.seestar_username).on_input(Message::SeestarUser).width(90),
+                    input_field("", &c.seestar_username)
+                        .on_input(Message::SeestarUser)
+                        .width(Length::FillPortion(1)),
                     text("password"),
                     input_field("", &c.seestar_password)
                         .on_input(Message::SeestarPass)
                         .secure(true)
-                        .width(90),
+                        .width(Length::FillPortion(1)),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
             ),
             form_row(
                 "DWARF Wi-Fi",
-                input_field("", &c.dwarf_host).on_input(Message::DwarfHost).width(160),
+                input_field("", &c.dwarf_host)
+                    .on_input(Message::DwarfHost)
+                    .width(Length::Fill),
             ),
             form_row(
                 "Stacked results",
@@ -1663,6 +1766,9 @@ impl App {
                 .on_press(Message::SaveSettings),
         ]
         .spacing(10)
+        .width(Length::Fill)
+        // Room for the scrollbar.
+        .padding(iced::Padding::ZERO.right(14))
         .into()
     }
 }
@@ -1841,6 +1947,15 @@ fn theme_picker<'a>(current: &str) -> Element<'a, Message> {
         .into()
 }
 
+/// A column title that sorts the telescope file list when clicked.
+fn sort_header<'a>(title: &str, by: SortBy, sort: FileSort) -> Element<'a, Message> {
+    button(bold(format!("{title}{}", sort.arrow(by))))
+        .style(style::ghost)
+        .padding(0)
+        .on_press(Message::SortFiles(by))
+        .into()
+}
+
 fn tip<'a>(content: impl Into<Element<'a, Message>>, hint: &'a str) -> Element<'a, Message> {
     tooltip(
         content,
@@ -1993,9 +2108,38 @@ mod tests {
             folder: dir.into(),
         };
         let files = vec![f("b", "1"), f("a", "2"), f("b", "3")];
-        let g = group_files(&files);
+        let g = group_files(&files, FileSort::default());
         assert_eq!(g.len(), 2);
         assert_eq!(g[0], ("b".to_string(), vec![0, 2]));
         assert_eq!(g[1], ("a".to_string(), vec![1]));
+    }
+
+    #[test]
+    fn group_files_sorts_by_name_and_date() {
+        use std::time::UNIX_EPOCH;
+        let f = |dir: &str, name: &str, secs: u64| RemoteFile {
+            path: format!("{dir}/{name}"),
+            name: name.into(),
+            size: 1,
+            mtime: Some(UNIX_EPOCH + Duration::from_secs(secs)),
+            kind: "light",
+            local_dir: dir.into(),
+            folder: dir.into(),
+        };
+        let files = vec![f("b", "y", 30), f("A", "z", 10), f("b", "x", 20)];
+        let by = |by, desc| FileSort { by: Some(by), desc };
+        let g = group_files(&files, by(SortBy::Name, false));
+        assert_eq!(g, vec![("A".into(), vec![1]), ("b".into(), vec![2, 0])]);
+        let g = group_files(&files, by(SortBy::Name, true));
+        assert_eq!(g, vec![("b".into(), vec![0, 2]), ("A".into(), vec![1])]);
+        let g = group_files(&files, by(SortBy::Date, true));
+        assert_eq!(g, vec![("b".into(), vec![0, 2]), ("A".into(), vec![1])]);
+        let g = group_files(&files, by(SortBy::Date, false));
+        assert_eq!(g, vec![("A".into(), vec![1]), ("b".into(), vec![2, 0])]);
+        // Clicking the same column flips it; a new column starts fresh.
+        let s = FileSort::default().click(SortBy::Name);
+        assert_eq!(s, by(SortBy::Name, false));
+        assert_eq!(s.click(SortBy::Name), by(SortBy::Name, true));
+        assert_eq!(s.click(SortBy::Date), by(SortBy::Date, true));
     }
 }
